@@ -862,18 +862,40 @@ pub fn read_geotiff_meta_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
 }
 
 priv fn decode_ifd_pixels(b: [u8], ifd: TiffIfd, le: bool, pt: PixelType) -> Vec<f64> fails { TerrioError } {
+    decode_ifd_window_pixels(b, ifd, le, pt, 0, 0, ifd.width, ifd.height)?
+}
+
+priv fn decode_ifd_window_pixels(
+    b: [u8],
+    ifd: TiffIfd,
+    le: bool,
+    pt: PixelType,
+    col_off: u64,
+    row_off: u64,
+    win_w: u64,
+    win_h: u64,
+) -> Vec<f64> fails { TerrioError } {
     if ifd.width == 0 || ifd.height == 0 || ifd.samples_per_pixel == 0 {
         fail TerrioError.Format { message: "GeoTIFF has zero dimensions or bands" }
+    }
+    if win_w == 0 || win_h == 0 || col_off >= ifd.width || row_off >= ifd.height
+        || win_w > ifd.width - col_off || win_h > ifd.height - row_off
+    {
+        fail TerrioError.InvalidArgument {
+            message: "GeoTIFF window ($col_off,$row_off ${win_w}x$win_h) out of bounds for ${ifd.width}x${ifd.height}"
+        }
     }
     let sb = PixelType.byte_size(pt)
     let w = ifd.width
     let h = ifd.height
     let bands = ifd.samples_per_pixel
-    if w > 65536 || h > 65536 || bands > 4096 || w * h * bands > 67_108_864 {
-        fail TerrioError.Format { message: "GeoTIFF raster exceeds in-memory pixel limit" }
+    if win_w > 65536 || win_h > 65536 || bands > 4096 || win_w * win_h * bands > 67_108_864 {
+        fail TerrioError.Format { message: "GeoTIFF raster window exceeds in-memory pixel limit" }
     }
+    let col_end = col_off + win_w
+    let row_end = row_off + win_h
     let fill_val = ifd.nodata ?? 0.0
-    let plane_size = w * h
+    let plane_size = win_w * win_h
 
     if ifd.is_tiled {
         let tw = ifd.tile_width
@@ -893,19 +915,24 @@ priv fn decode_ifd_pixels(b: [u8], ifd: TiffIfd, le: bool, pt: PixelType) -> Vec
         if ifd.offsets.len() < total_tiles || ifd.byte_counts.len() < total_tiles {
             fail TerrioError.Format { message: "GeoTIFF tile offset/bytecount table incomplete" }
         }
+        let data: Vec<f64> = Vec.filled(win_w * win_h * bands, fill_val)
         for tidx in 0u64..total_tiles {
-            let off = ifd.offsets[tidx]
-            let cnt = ifd.byte_counts[tidx]
-            if off > 0 && cnt > 0 && (off > b.len() || cnt > b.len() - off) {
-                fail TerrioError.Format { message: "GeoTIFF tile out of bounds" }
+            let band_plane = if ifd.planar_config == 2 { tidx / tiles_per_band } else { 0u64 }
+            let local_t = if ifd.planar_config == 2 { tidx % tiles_per_band } else { tidx }
+            let tx = local_t % tiles_x
+            let ty = local_t / tiles_x
+            let x0 = tx * tw
+            let y0 = ty * th
+            if x0 >= col_end || x0 + tw <= col_off || y0 >= row_end || y0 + th <= row_off {
+                continue
             }
-        }
-        let data: Vec<f64> = Vec.filled(w * h * bands, fill_val)
-        for tidx in 0u64..total_tiles {
             let off = ifd.offsets[tidx]
             let cnt = ifd.byte_counts[tidx]
             if off == 0 || cnt == 0 {
                 continue
+            }
+            if off > b.len() || cnt > b.len() - off {
+                fail TerrioError.Format { message: "GeoTIFF tile out of bounds" }
             }
             let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected)?
             if ifd.predictor == 2 {
@@ -913,29 +940,25 @@ priv fn decode_ifd_pixels(b: [u8], ifd: TiffIfd, le: bool, pt: PixelType) -> Vec
             } else if ifd.predictor == 3 {
                 undo_float_predictor(mut block, tw, th, block_samples, ifd.bits_per_sample, le)
             }
-            let band_plane = if ifd.planar_config == 2 { tidx / tiles_per_band } else { 0u64 }
-            let local_t = if ifd.planar_config == 2 { tidx % tiles_per_band } else { tidx }
-            let tx = local_t % tiles_x
-            let ty = local_t / tiles_x
-            let x0 = tx * tw
-            let y0 = ty * th
             let bv = block.view_of()
-            for r in 0u64..th {
-                let gy = y0 + r
-                if gy >= h { break }
-                for c in 0u64..tw {
-                    let gx = x0 + c
-                    if gx >= w { break }
+            let r_start = if row_off > y0 { row_off - y0 } else { 0u64 }
+            let r_stop = std.num.min(th, row_end - y0)
+            let c_start = if col_off > x0 { col_off - x0 } else { 0u64 }
+            let c_stop = std.num.min(tw, col_end - x0)
+            for r in r_start..r_stop {
+                let wy = (y0 + r) - row_off
+                for c in c_start..c_stop {
+                    let wx = (x0 + c) - col_off
                     if ifd.planar_config == 2 {
                         let boff = (r * tw + c) * sb
                         if boff + sb <= bv.len() {
-                            data[band_plane * plane_size + gy * w + gx] = read_sample_f64(bv, boff, pt, le)
+                            data[band_plane * plane_size + wy * win_w + wx] = read_sample_f64(bv, boff, pt, le)
                         }
                     } else {
                         for band in 0u64..bands {
                             let boff = ((r * tw + c) * bands + band) * sb
                             if boff + sb <= bv.len() {
-                                data[band * plane_size + gy * w + gx] = read_sample_f64(bv, boff, pt, le)
+                                data[band * plane_size + wy * win_w + wx] = read_sample_f64(bv, boff, pt, le)
                             }
                         }
                     }
@@ -954,24 +977,26 @@ priv fn decode_ifd_pixels(b: [u8], ifd: TiffIfd, le: bool, pt: PixelType) -> Vec
     if ifd.offsets.len() < total_strips || ifd.byte_counts.len() < total_strips {
         fail TerrioError.Format { message: "GeoTIFF strip offset/bytecount table incomplete" }
     }
+    let data: Vec<f64> = Vec.filled(win_w * win_h * bands, fill_val)
     for sidx in 0u64..total_strips {
-        let off = ifd.offsets[sidx]
-        let cnt = ifd.byte_counts[sidx]
-        if off > 0 && cnt > 0 && (off > b.len() || cnt > b.len() - off) {
-            fail TerrioError.Format { message: "GeoTIFF strip out of bounds" }
+        let band_plane = if ifd.planar_config == 2 { sidx / strips_per_band } else { 0u64 }
+        let local_s = if ifd.planar_config == 2 { sidx % strips_per_band } else { sidx }
+        let y0 = local_s * rps
+        let strip_rows = std.num.min(rps, h - y0)
+        if y0 >= row_end || y0 + strip_rows <= row_off {
+            continue
         }
-    }
-    let data: Vec<f64> = Vec.filled(w * h * bands, fill_val)
-    for sidx in 0u64..total_strips {
         let off = ifd.offsets[sidx]
         let cnt = ifd.byte_counts[sidx]
         if off == 0 || cnt == 0 {
             continue
         }
-        let band_plane = if ifd.planar_config == 2 { sidx / strips_per_band } else { 0u64 }
-        let local_s = if ifd.planar_config == 2 { sidx % strips_per_band } else { sidx }
-        let y0 = local_s * rps
-        let strip_rows = std.num.min(rps, h - y0)
+        if off > b.len() || cnt > b.len() - off {
+            fail TerrioError.Format { message: "GeoTIFF strip out of bounds" }
+        }
+        if w * strip_rows > MAX_BLOCK_BYTES / (block_samples * sb) {
+            fail TerrioError.Format { message: "GeoTIFF strip byte size exceeds limit" }
+        }
         let expected = w * strip_rows * block_samples * sb
         let block = decompress_block(b[off..(off + cnt)], ifd.compression, expected)?
         if ifd.predictor == 2 {
@@ -980,19 +1005,22 @@ priv fn decode_ifd_pixels(b: [u8], ifd: TiffIfd, le: bool, pt: PixelType) -> Vec
             undo_float_predictor(mut block, w, strip_rows, block_samples, ifd.bits_per_sample, le)
         }
         let bv = block.view_of()
-        for r in 0u64..strip_rows {
-            let gy = y0 + r
-            for c in 0u64..w {
+        let r_start = if row_off > y0 { row_off - y0 } else { 0u64 }
+        let r_stop = std.num.min(strip_rows, row_end - y0)
+        for r in r_start..r_stop {
+            let wy = (y0 + r) - row_off
+            for c in col_off..col_end {
+                let wx = c - col_off
                 if ifd.planar_config == 2 {
                     let boff = (r * w + c) * sb
                     if boff + sb <= bv.len() {
-                        data[band_plane * plane_size + gy * w + c] = read_sample_f64(bv, boff, pt, le)
+                        data[band_plane * plane_size + wy * win_w + wx] = read_sample_f64(bv, boff, pt, le)
                     }
                 } else {
                     for band in 0u64..bands {
                         let boff = ((r * w + c) * bands + band) * sb
                         if boff + sb <= bv.len() {
-                            data[band * plane_size + gy * w + c] = read_sample_f64(bv, boff, pt, le)
+                            data[band * plane_size + wy * win_w + wx] = read_sample_f64(bv, boff, pt, le)
                         }
                     }
                 }
@@ -1140,6 +1168,88 @@ pub fn read_geotiff_bytes(b: [u8]) -> RasterBuffer fails { TerrioError } {
     }
 }
 
+
+priv fn slice_mask_window(mask: Vec<u8>, full_w: u64, col_off: u64, row_off: u64, win_w: u64, win_h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(win_w * win_h)
+    for r in 0u64..win_h {
+        let row_base = (row_off + r) * full_w + col_off
+        for c in 0u64..win_w {
+            out.push(mask[row_base + c])
+        }
+    }
+    out
+}
+
+/// Decode a pixel window `(col_off, row_off, width, height)` from a GeoTIFF / COG byte buffer,
+/// decompressing only tiles or strips intersecting the requested window.
+pub fn read_geotiff_window_bytes(
+    b: [u8],
+    col_off: u64,
+    row_off: u64,
+    width: u64,
+    height: u64,
+) -> RasterBuffer fails { TerrioError } {
+    let (le, bigtiff, ifds) = parse_tiff_ifds(b)?
+    let ifd = ifds[0]
+    let pt = pixel_type_of(ifd.bits_per_sample, ifd.sample_format)?
+    let data = decode_ifd_window_pixels(b, ifd, le, pt, col_off, row_off, width, height)?
+    let mask_opt: Option<Vec<u8>> = if find_matching_mask(b, ifds, le, ifd.width, ifd.height) is .Some(full_mask) {
+        .Some(slice_mask_window(full_mask, ifd.width, col_off, row_off, width, height))
+    } else {
+        .None
+    }
+    let base_gt = extract_geotransform(ifd)
+    let orig = GeoTransform.pixel_to_world(base_gt, col_off.to_f64(), row_off.to_f64())
+    let win_gt = GeoTransform { c: orig.x, f: orig.y, ..base_gt }
+
+    RasterBuffer {
+        width
+        height
+        band_count: ifd.samples_per_pixel
+        pixel_type: pt
+        compression: ifd.compression
+        is_tiled: ifd.is_tiled
+        tile_width: ifd.tile_width
+        tile_length: ifd.tile_length
+        is_bigtiff: bigtiff
+        overview_count: count_non_mask_overviews(ifds)
+        transform: win_gt
+        crs_spec: extract_crs_spec(ifd)
+        nodata: ifd.nodata
+        mask: mask_opt
+        data
+    }
+}
+
+/// Decode the minimal pixel window intersecting `bbox` in dataset CRS coordinates,
+/// decompressing only intersecting tiles or strips.
+pub fn read_geotiff_bbox_bytes(b: [u8], bbox: Bounds2) -> RasterBuffer fails { TerrioError } {
+    let (le, bigtiff, ifds) = parse_tiff_ifds(b)?
+    let _ = (le, bigtiff)
+    let ifd = ifds[0]
+    let gt = extract_geotransform(ifd)
+    let c0 = GeoTransform.world_to_pixel(gt, bbox.min_x, bbox.min_y)?
+    let c1 = GeoTransform.world_to_pixel(gt, bbox.max_x, bbox.min_y)?
+    let c2 = GeoTransform.world_to_pixel(gt, bbox.min_x, bbox.max_y)?
+    let c3 = GeoTransform.world_to_pixel(gt, bbox.max_x, bbox.max_y)?
+    let min_col_f = std.f64.floor(std.f64.min(std.f64.min(c0.x, c1.x), std.f64.min(c2.x, c3.x)))
+    let max_col_f = std.f64.ceil(std.f64.max(std.f64.max(c0.x, c1.x), std.f64.max(c2.x, c3.x)))
+    let min_row_f = std.f64.floor(std.f64.min(std.f64.min(c0.y, c1.y), std.f64.min(c2.y, c3.y)))
+    let max_row_f = std.f64.ceil(std.f64.max(std.f64.max(c0.y, c1.y), std.f64.max(c2.y, c3.y)))
+    let fw = ifd.width.to_f64()
+    let fh = ifd.height.to_f64()
+    if max_col_f <= 0.0 || max_row_f <= 0.0 || min_col_f >= fw || min_row_f >= fh {
+        fail TerrioError.InvalidArgument { message: "GeoTIFF bbox does not intersect raster extent" }
+    }
+    let col_off = std.f64.max(0.0, min_col_f).to_u64()
+    let row_off = std.f64.max(0.0, min_row_f).to_u64()
+    let col_end = std.f64.min(fw, max_col_f).to_u64()
+    let row_end = std.f64.min(fh, max_row_f).to_u64()
+    if col_end <= col_off || row_end <= row_off {
+        fail TerrioError.InvalidArgument { message: "GeoTIFF bbox produces empty pixel window" }
+    }
+    read_geotiff_window_bytes(b, col_off, row_off, col_end - col_off, row_end - row_off)?
+}
 /// Decode a specific 0-based overview IFD from a GeoTIFF / COG byte buffer (including matching overview mask).
 pub fn read_geotiff_overview_bytes(b: [u8], ovr_idx: u64) -> RasterBuffer fails { TerrioError } {
     let (le, bigtiff, ifds) = parse_tiff_ifds(b)?

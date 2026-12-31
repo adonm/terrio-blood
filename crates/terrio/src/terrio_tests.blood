@@ -778,3 +778,64 @@ test "LAZ Point10 compression, COPC octree hierarchy, multi-chunk Zarr v2/v3, an
     let bad_filter = parse_zarr_v2_meta("{\"zarr_format\":2,\"shape\":[2,2],\"chunks\":[2,2],\"dtype\":\"<f4\",\"compressor\":null,\"order\":\"C\",\"filters\":[{\"id\":\"delta\"}]}")?
     assert bad_filter.unsupported_codec is .Some(_)
 }
+
+test "GeoTIFF tile-selective window and bbox reads match full decode" {
+    // 32x32 2-band raster with 16x16 tiles (4 tiles total) and north-up geotransform (0, 32), 1x1 pixels
+    let w: u64 = 32
+    let h: u64 = 32
+    let data: Vec<f64> = Vec.with_capacity(w * h * 2)
+    for b in 0u64..2 {
+        for r in 0u64..h {
+            for c in 0u64..w {
+                data.push((b * 10000 + r * 100 + c).to_f64())
+            }
+        }
+    }
+    let gt = GeoTransform.north_up(100.0, 232.0, 1.0, 1.0)?
+    let rb = RasterBuffer {
+        width: w, height: h, band_count: 2, pixel_type: .F32,
+        compression: 8, is_tiled: true, tile_width: 16, tile_length: 16,
+        is_bigtiff: false, overview_count: 0, transform: gt,
+        crs_spec: .Some("EPSG:3857"), nodata: .None, mask: .None, data,
+    }
+    let tiled_opts = GeoTiffWriteOptions {
+        compression: .Deflate, tiled: true, tile_size: 16,
+        cog: true, overview_levels: 0, overview_resampling: .Average,
+    }
+    let tiled_bytes = write_geotiff_bytes(rb, tiled_opts)?
+    let win = read_geotiff_window_bytes(tiled_bytes.view_of(), 12, 10, 10, 12)?
+    assert win.width == 10 && win.height == 12 && win.band_count == 2
+    assert_near(win.transform.c, 112.0, 1e-9)
+    assert_near(win.transform.f, 222.0, 1e-9)
+    for b in 0u64..2 {
+        for r in 0u64..12 {
+            for c in 0u64..10 {
+                let got = win.data[b * 120 + r * 10 + c]
+                let exp = (b * 10000 + (10 + r) * 100 + (12 + c)).to_f64()
+                assert_near(got, exp, 1e-5)
+            }
+        }
+    }
+
+    // Spatial bbox read covering x=[116, 124], y=[200, 208] -> cols [16..24), rows [24..32) (bottom-right tile only)
+    let bb = Bounds2 { min_x: 116.0, min_y: 200.0, max_x: 124.0, max_y: 208.0 }
+    let bwin = read_geotiff_bbox_bytes(tiled_bytes.view_of(), bb)?
+    assert bwin.width == 8 && bwin.height == 8
+    assert_near(bwin.transform.c, 116.0, 1e-9)
+    assert_near(bwin.transform.f, 208.0, 1e-9)
+    assert_near(bwin.data[0], 2416.0, 1e-5)
+
+    // Striped GeoTIFF window read matches too
+    let strip_opts = GeoTiffWriteOptions {
+        compression: .None, tiled: false, tile_size: 256,
+        cog: false, overview_levels: 0, overview_resampling: .Average,
+    }
+    let strip_bytes = write_geotiff_bytes(rb, strip_opts)?
+    let swin = read_geotiff_window_bytes(strip_bytes.view_of(), 5, 6, 7, 8)?
+    assert swin.width == 7 && swin.height == 8
+    assert_near(swin.data[0], 605.0, 1e-5)
+    assert_near(swin.data[56], 10605.0, 1e-5)
+
+    // Disjoint bbox fails cleanly
+    assert (try read_geotiff_bbox_bytes(tiled_bytes.view_of(), Bounds2 { min_x: 500.0, min_y: 500.0, max_x: 510.0, max_y: 510.0 })).is_err()
+}
