@@ -183,21 +183,22 @@ priv fn bounds_intersects_raw(
         && min_y <= q.max_y
 }
 
-/// Traverse a FlatGeobuf v3 packed Hilbert R-tree and return matching leaf feature byte offsets
-/// (relative to the start of the feature section).
+/// Traverse a FlatGeobuf v3 packed Hilbert R-tree and return matching `(feature_byte_offset, feature_id)`
+/// pairs (offsets relative to the start of the feature section; 1-based `feature_id` in file order).
 priv fn fgb_search_rtree(
     tree: [u8],
     num_items: u64,
     node_size: u64,
     q: Bounds2,
-) -> Vec<u64> fails { TerrioError } {
+) -> Vec<(u64, i64)> fails { TerrioError } {
     let bounds = fgb_level_bounds(num_items, node_size)?
     if bounds.is_empty() {
         return []
     }
     let ns = if node_size < 2 { 2 } else { node_size }
     let leaf_lvl = bounds.len() - 1
-    let matched: Vec<u64> = []
+    let leaf_start = bounds[leaf_lvl].0
+    let matched: Vec<(u64, i64)> = []
     let stack: Vec<(u64, u64)> = [(0, 0)]
     let max_visits = bounds[leaf_lvl].1 + 16
     let visits: u64 = 0
@@ -220,15 +221,15 @@ priv fn fgb_search_rtree(
             }
             let node_off = fb_u64(tree, off + 32)?
             if lvl == leaf_lvl {
-                matched.push(node_off)
+                let fid = (ni - leaf_start + 1).to_i64()
+                matched.push((node_off, fid))
             } else {
+                // Per FlatGeobuf v3 PackedRTree, internal node offsets are absolute child node indices.
                 let next_lvl = lvl + 1
                 let next_start = bounds[next_lvl].0
                 let next_end = bounds[next_lvl].1
                 if node_off >= next_start && node_off < next_end {
                     stack.push((next_lvl, node_off))
-                } else if node_off < next_end - next_start {
-                    stack.push((next_lvl, next_start + node_off))
                 } else {
                     fail TerrioError.Format { message: "FlatGeobuf spatial index child offset out of bounds" }
                 }
@@ -240,11 +241,23 @@ priv fn fgb_search_rtree(
     }
     // Sort and deduplicate feature offsets ascending for deterministic sequential read order
     if matched.len() > 1 {
-        matched.sort()
-        let dedup: Vec<u64> = Vec.with_capacity(matched.len())
+        matched.sort_by { a, b =>
+            if a.0 < b.0 {
+                Ordering.Less
+            } else if a.0 > b.0 {
+                Ordering.Greater
+            } else if a.1 < b.1 {
+                Ordering.Less
+            } else if a.1 > b.1 {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+        let dedup: Vec<(u64, i64)> = Vec.with_capacity(matched.len())
         dedup.push(matched[0])
         for i in 1u64..matched.len() {
-            if matched[i] != matched[i - 1] {
+            if matched[i].0 != matched[i - 1].0 {
                 dedup.push(matched[i])
             }
         }
@@ -377,6 +390,7 @@ priv fn fgb_parse_feature_at(
     }
     (Feature { id: .Some(fid), geometry: geom, properties: props }, start + fsize)
 }
+
 priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) -> Option<Geometry> fails { TerrioError } {
     if depth > 8 {
         fail TerrioError.Format { message: "FlatGeobuf geometry nesting too deep" }
@@ -650,44 +664,25 @@ pub fn parse_flatgeobuf_bytes(raw: [u8], layer_name: str) -> VectorLayer fails {
     let features: Vec<Feature> = []
     let next_fid: i64 = 1
     while pos + 4 <= raw.len() {
-        let fsize = fb_u32(raw, pos)?.to_u64()
-        pos += 4
-        if fsize == 0 || fsize > raw.len() - pos {
-            fail TerrioError.Format { message: "FlatGeobuf feature size out of bounds" }
-        }
-        let fbuf = raw[pos..(pos + fsize)]
-        pos += fsize
-        let froot = fb_u32(fbuf, 0)?.to_u64()
-        if froot >= fbuf.len() {
-            fail TerrioError.Format { message: "FlatGeobuf invalid feature root" }
-        }
-        let geom: Option<Geometry> = if fb_field_pos(fbuf, froot, 0)? is .Some(gp) {
-            let gtbl = fb_indirect(fbuf, gp)?
-            fgb_parse_geometry(fbuf, gtbl, hdr_gtype, 0)?
-        } else {
-            .None
-        }
-        let props = if fb_field_pos(fbuf, froot, 1)? is .Some(pp) {
-            if fb_field_pos(fbuf, froot, 2)? is .Some(fcp) {
-                let fcols = fgb_parse_columns(fbuf, fcp)?
-                fgb_parse_properties(fbuf, pp, fcols)?
-            } else {
-                fgb_parse_properties(fbuf, pp, cols)?
-            }
-        } else {
-            Map.new()
-        }
-        features.push(Feature { id: .Some(next_fid), geometry: geom, properties: props })
+        let (feat, next_pos) = fgb_parse_feature_at(raw, pos, hdr_gtype, cols, next_fid)?
+        pos = next_pos
+        features.push(move feat)
         next_fid += 1
     }
     VectorLayer { name, crs_spec, features }
 }
 
-
 /// Parse only features from a FlatGeobuf v3 (`.fgb`) byte slice whose geometry bounding boxes
 /// intersect `bbox`, using the embedded Hilbert R-tree spatial index when present (and falling
-/// back to a bbox-filtered sequential scan when `index_node_size == 0`).
+/// back to a bbox-filtered sequential scan when `index_node_size == 0`). Geometry-less features
+/// are excluded, and returned feature IDs match file-order 1-based IDs from `parse_flatgeobuf_bytes`.
 pub fn parse_flatgeobuf_bbox_bytes(raw: [u8], layer_name: str, bbox: Bounds2) -> VectorLayer fails { TerrioError } {
+    if !std.f64.is_finite(bbox.min_x) || !std.f64.is_finite(bbox.min_y)
+        || !std.f64.is_finite(bbox.max_x) || !std.f64.is_finite(bbox.max_y)
+        || bbox.min_x > bbox.max_x || bbox.min_y > bbox.max_y
+    {
+        fail TerrioError.InvalidArgument { message: "FlatGeobuf bbox must have finite coordinates with min <= max" }
+    }
     if raw.len() < 12 {
         fail TerrioError.Format { message: "FlatGeobuf file too short" }
     }
@@ -729,7 +724,6 @@ pub fn parse_flatgeobuf_bbox_bytes(raw: [u8], layer_name: str, bbox: Bounds2) ->
     }
 
     let features: Vec<Feature> = []
-    let next_fid: i64 = 1
     if index_node_size > 0 && feat_count > 0 {
         let tree_sz = fgb_tree_bytes(feat_count, index_node_size)?
         if tree_sz > raw.len() - pos {
@@ -737,22 +731,23 @@ pub fn parse_flatgeobuf_bbox_bytes(raw: [u8], layer_name: str, bbox: Bounds2) ->
         }
         let tree_slice = raw[pos..(pos + tree_sz)]
         let feat_base = pos + tree_sz
-        let offsets = fgb_search_rtree(tree_slice, feat_count, index_node_size, bbox)?
-        for rel_off in offsets {
+        let matches = fgb_search_rtree(tree_slice, feat_count, index_node_size, bbox)?
+        for (rel_off, fid) in matches {
             if rel_off > raw.len() - feat_base {
                 fail TerrioError.Format { message: "FlatGeobuf indexed feature offset out of bounds" }
             }
-            let (feat, _) = fgb_parse_feature_at(raw, feat_base + rel_off, hdr_gtype, cols, next_fid)?
+            let (feat, _) = fgb_parse_feature_at(raw, feat_base + rel_off, hdr_gtype, cols, fid)?
             features.push(move feat)
-            next_fid += 1
         }
         return VectorLayer { name, crs_spec, features }
     }
 
     // Unindexed fallback: scan sequentially and filter by geometry bounds
+    let next_fid: i64 = 1
     while pos + 4 <= raw.len() {
         let (feat, next_pos) = fgb_parse_feature_at(raw, pos, hdr_gtype, cols, next_fid)?
         pos = next_pos
+        next_fid += 1
         let keep = if feat.geometry is .Some(g) {
             if Geometry.bounds(g) is .Some(fb) {
                 bounds_intersects_raw(fb.min_x, fb.min_y, fb.max_x, fb.max_y, bbox)
@@ -764,7 +759,6 @@ pub fn parse_flatgeobuf_bbox_bytes(raw: [u8], layer_name: str, bbox: Bounds2) ->
         }
         if keep {
             features.push(move feat)
-            next_fid += 1
         }
     }
     VectorLayer { name, crs_spec, features }
@@ -1244,6 +1238,7 @@ pub fn to_flatgeobuf_bytes(layer: VectorLayer) -> Vec<u8> {
 
 /// Encode a `VectorLayer` as a FlatGeobuf v3 (`.fgb`) binary file with a Hilbert-sorted
 /// packed R-tree spatial index (`node_size`, typically `16`; pass `0` for unindexed output).
+/// Features are reordered by 2D Hilbert curve index, so input feature order and IDs are not preserved.
 pub fn to_flatgeobuf_indexed_bytes(layer: VectorLayer, node_size: u16) -> Vec<u8> {
     if node_size == 0u16 || layer.features.is_empty() {
         return to_flatgeobuf_bytes(layer)

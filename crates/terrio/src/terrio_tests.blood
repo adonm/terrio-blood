@@ -907,6 +907,7 @@ test "FlatGeobuf packed Hilbert R-tree indexed write and bbox query" {
     assert full.features.len() == 25
 
     // Spatial bbox query [15..35] x [15..35] hits exactly (20,20), (30,20), (20,30), (30,30)
+    // and preserves the same file-order feature IDs as parse_flatgeobuf_bytes
     let sub = parse_flatgeobuf_bbox_bytes(
         indexed.view_of(),
         "grid",
@@ -919,6 +920,13 @@ test "FlatGeobuf packed Hilbert R-tree indexed write and bbox query" {
         } else {
             assert false
         }
+        let .Some(fid) = f.id else { assert false; return }
+        let idx = (fid - 1).to_u64()
+        assert idx < full.features.len()
+        assert full.features[idx].id == f.id
+        let .Some(fv1) = full.features[idx].properties.get_view("cell") else { assert false; return }
+        let .Some(fv2) = f.properties.get_view("cell") else { assert false; return }
+        assert FieldValue.to_text(fv1.to_owned()) == FieldValue.to_text(fv2.to_owned())
     }
 
     // Disjoint bbox returns 0 features
@@ -929,14 +937,29 @@ test "FlatGeobuf packed Hilbert R-tree indexed write and bbox query" {
     )?
     assert empty.features.len() == 0
 
-    // Unindexed FlatGeobuf falls back cleanly to bbox-filtered scan
+    // Invalid (inverted, NaN, infinite) bboxes fail with InvalidArgument
+    assert (try parse_flatgeobuf_bbox_bytes(indexed.view_of(), "grid", Bounds2 { min_x: 35.0, min_y: 15.0, max_x: 15.0, max_y: 35.0 })).is_err()
+    assert (try parse_flatgeobuf_bbox_bytes(indexed.view_of(), "grid", Bounds2 { min_x: std.f64.NAN, min_y: 15.0, max_x: 35.0, max_y: 35.0 })).is_err()
+    assert (try parse_flatgeobuf_bbox_bytes(indexed.view_of(), "grid", Bounds2 { min_x: std.f64.NEG_INFINITY, min_y: 15.0, max_x: 35.0, max_y: 35.0 })).is_err()
+
+    // Unindexed FlatGeobuf falls back cleanly to bbox-filtered scan with matching file-order IDs
     let unindexed = to_flatgeobuf_bytes(layer)
+    let full_u = parse_flatgeobuf_bytes(unindexed.view_of(), "grid")?
     let sub_u = parse_flatgeobuf_bbox_bytes(
         unindexed.view_of(),
         "grid",
         Bounds2 { min_x: 15.0, min_y: 15.0, max_x: 35.0, max_y: 35.0 },
     )?
     assert sub_u.features.len() == 4
+    for f in sub_u.features {
+        let .Some(fid) = f.id else { assert false; return }
+        let idx = (fid - 1).to_u64()
+        assert idx < full_u.features.len()
+        assert full_u.features[idx].id == f.id
+        let .Some(uv1) = full_u.features[idx].properties.get_view("cell") else { assert false; return }
+        let .Some(uv2) = f.properties.get_view("cell") else { assert false; return }
+        assert FieldValue.to_text(uv1.to_owned()) == FieldValue.to_text(uv2.to_owned())
+    }
 
     // Single feature and node_size == 1 (clamped to 2 in header and tree)
     let one_layer = VectorLayer {
