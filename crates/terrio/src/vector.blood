@@ -38,6 +38,7 @@ pub enum Geometry {
     MultiPoint(Vec<Point2>)
     MultiLineString(Vec<Vec<Point2>>)
     MultiPolygon(Vec<Vec<Vec<Point2>>>)
+    GeometryCollection(Vec<Geometry>)
 }
 
 pub fn Geometry.type_name(g: Geometry) -> str {
@@ -48,6 +49,7 @@ pub fn Geometry.type_name(g: Geometry) -> str {
         .MultiPoint(_) => "MultiPoint"
         .MultiLineString(_) => "MultiLineString"
         .MultiPolygon(_) => "MultiPolygon"
+        .GeometryCollection(_) => "GeometryCollection"
     }
 }
 
@@ -96,6 +98,15 @@ pub fn Geometry.bounds(g: Geometry) -> Option<Bounds2> {
             }
             acc
         }
+        .GeometryCollection(geoms) => {
+            for child in geoms {
+                if Geometry.bounds(child) is .Some(cb) {
+                    acc = extend_bounds(mut acc, Point2 { x: cb.min_x, y: cb.min_y })
+                    acc = extend_bounds(mut acc, Point2 { x: cb.max_x, y: cb.max_y })
+                }
+            }
+            acc
+        }
     }
 }
 
@@ -135,6 +146,13 @@ pub fn Geometry.area(g: Geometry) -> f64 {
             }
             total
         }
+        .GeometryCollection(geoms) => {
+            let total = 0.0
+            for child in geoms {
+                total += Geometry.area(child)
+            }
+            total
+        }
         _ => 0.0
     }
 }
@@ -167,6 +185,13 @@ pub fn Geometry.length(g: Geometry) -> f64 {
                 for r in rings {
                     total += polyline_length(r)
                 }
+            }
+            total
+        }
+        .GeometryCollection(geoms) => {
+            let total = 0.0
+            for child in geoms {
+                total += Geometry.length(child)
             }
             total
         }
@@ -281,6 +306,19 @@ pub fn Geometry.centroid(g: Geometry) -> Option<Point2> {
             }
             if asum == 0.0 { .None } else { .Some(Point2 { x: sx / asum, y: sy / asum }) }
         }
+        .GeometryCollection(geoms) => {
+            let sx = 0.0
+            let sy = 0.0
+            let n: u64 = 0
+            for child in geoms {
+                if Geometry.centroid(child) is .Some(c) {
+                    sx += c.x
+                    sy += c.y
+                    n += 1
+                }
+            }
+            if n == 0 { .None } else { .Some(Point2 { x: sx / n.to_f64(), y: sy / n.to_f64() }) }
+        }
     }
 }
 
@@ -370,6 +408,13 @@ pub fn Geometry.simplify(g: Geometry, tolerance: f64) -> Geometry {
             }
             .MultiPolygon(out)
         }
+        .GeometryCollection(geoms) => {
+            let out: Vec<Geometry> = Vec.with_capacity(geoms.len())
+            for child in geoms {
+                out.push(Geometry.simplify(child, tolerance))
+            }
+            .GeometryCollection(out)
+        }
     }
 }
 
@@ -422,6 +467,12 @@ pub fn Geometry.is_valid(g: Geometry) -> bool {
             if polys.len() == 0 { return false }
             for rings in polys {
                 if !Geometry.is_valid(.Polygon(rings.clone())) { return false }
+            }
+            true
+        }
+        .GeometryCollection(geoms) => {
+            for child in geoms {
+                if !Geometry.is_valid(child) { return false }
             }
             true
         }
@@ -677,6 +728,15 @@ pub fn Geometry.clip_bounds(g: Geometry, b: Bounds2) -> Option<Geometry> {
                 }
             }
             if out.len() == 0 { .None } else { .Some(.MultiPolygon(out)) }
+        }
+        .GeometryCollection(geoms) => {
+            let out: Vec<Geometry> = []
+            for child in geoms {
+                if Geometry.clip_bounds(child, b) is .Some(cg) {
+                    out.push(cg)
+                }
+            }
+            if out.len() == 0 { .None } else { .Some(.GeometryCollection(out)) }
         }
     }
 }
@@ -1010,6 +1070,15 @@ pub fn Geometry.buffer(g: Geometry, distance: f64, quad_segs: u64) -> Option<Geo
             } else {
                 .Some(.MultiPolygon(out))
             }
+        }
+        .GeometryCollection(geoms) => {
+            let out: Vec<Geometry> = []
+            for child in geoms {
+                if Geometry.buffer(child, distance, quad_segs)? is .Some(bg) {
+                    out.push(bg)
+                }
+            }
+            if out.len() == 0 { .None } else { .Some(.GeometryCollection(out)) }
         }
     }
 }
