@@ -173,7 +173,14 @@ priv fn bounds_intersects_raw(
     max_y: f64,
     q: Bounds2,
 ) -> bool {
-    !(max_x < q.min_x || min_x > q.max_x || max_y < q.min_y || min_y > q.max_y)
+    min_x <= max_x
+        && min_y <= max_y
+        && q.min_x <= q.max_x
+        && q.min_y <= q.max_y
+        && max_x >= q.min_x
+        && min_x <= q.max_x
+        && max_y >= q.min_y
+        && min_y <= q.max_y
 }
 
 /// Traverse a FlatGeobuf v3 packed Hilbert R-tree and return matching leaf feature byte offsets
@@ -190,7 +197,6 @@ priv fn fgb_search_rtree(
     }
     let ns = if node_size < 2 { 2 } else { node_size }
     let leaf_lvl = bounds.len() - 1
-    let leaf_start = bounds[leaf_lvl].0
     let matched: Vec<u64> = []
     let stack: Vec<(u64, u64)> = [(0, 0)]
     let max_visits = bounds[leaf_lvl].1 + 16
@@ -217,29 +223,32 @@ priv fn fgb_search_rtree(
                 matched.push(node_off)
             } else {
                 let next_lvl = lvl + 1
-                let child_idx = if node_off < bounds[next_lvl].1 && node_off >= bounds[next_lvl].0 {
-                    node_off
+                let next_start = bounds[next_lvl].0
+                let next_end = bounds[next_lvl].1
+                if node_off >= next_start && node_off < next_end {
+                    stack.push((next_lvl, node_off))
+                } else if node_off < next_end - next_start {
+                    stack.push((next_lvl, next_start + node_off))
                 } else {
-                    bounds[next_lvl].0 + node_off
-                }
-                if child_idx < bounds[next_lvl].1 {
-                    stack.push((next_lvl, child_idx))
+                    fail TerrioError.Format { message: "FlatGeobuf spatial index child offset out of bounds" }
                 }
             }
         }
     }
-    let _ = leaf_start
-    // Sort feature offsets ascending for deterministic sequential read order
+    if !stack.is_empty() {
+        fail TerrioError.Format { message: "FlatGeobuf spatial index traversal limit exceeded" }
+    }
+    // Sort and deduplicate feature offsets ascending for deterministic sequential read order
     if matched.len() > 1 {
+        matched.sort()
+        let dedup: Vec<u64> = Vec.with_capacity(matched.len())
+        dedup.push(matched[0])
         for i in 1u64..matched.len() {
-            let key = matched[i]
-            let j = i
-            while j > 0 && matched[j - 1] > key {
-                matched[j] = matched[j - 1]
-                j -= 1
+            if matched[i] != matched[i - 1] {
+                dedup.push(matched[i])
             }
-            matched[j] = key
         }
+        return dedup
     }
     matched
 }
@@ -1013,7 +1022,7 @@ priv fn fgb_build_header_buf(layer: VectorLayer, cols: Vec<FgbCol>, hdr_gtype: u
     b.push_u16_le(0)                              // 6: has_tm
     b.push_u16_le(if has_cols { 16 } else { 0 })  // 7: columns (uoffset)
     b.push_u16_le(24)                             // 8: features_count (u64)
-    b.push_u16_le(32)                             // 9: index_node_size (u16 = 0)
+    b.push_u16_le(32)                             // 9: index_node_size (u16)
     b.push_u16_le(if has_crs { 36 } else { 0 })   // 10: crs (uoffset)
     // Align table start to 8 bytes so features_count at `tbl + 24` is 8-byte aligned
     fb_align(mut b, 8)
@@ -1239,6 +1248,7 @@ pub fn to_flatgeobuf_indexed_bytes(layer: VectorLayer, node_size: u16) -> Vec<u8
     if node_size == 0u16 || layer.features.is_empty() {
         return to_flatgeobuf_bytes(layer)
     }
+    let effective_ns: u16 = if node_size < 2u16 { 2u16 } else { node_size }
     let (hdr_gtype, cols) = fgb_infer_schema(layer)
     let ext = VectorLayer.bounds(layer) ?? Bounds2 { min_x: 0.0, min_y: 0.0, max_x: 1.0, max_y: 1.0 }
     let span_x = ext.max_x - ext.min_x
@@ -1251,9 +1261,11 @@ pub fn to_flatgeobuf_indexed_bytes(layer: VectorLayer, node_size: u16) -> Vec<u8
             if Geometry.bounds(g) is .Some(bb) {
                 let cx = 0.5 * (bb.min_x + bb.max_x)
                 let cy = 0.5 * (bb.min_y + bb.max_y)
-                let nx = if span_x > 0.0 { std.f64.clamp((cx - ext.min_x) / span_x, 0.0, 1.0) } else { 0.5 }
-                let ny = if span_y > 0.0 { std.f64.clamp((cy - ext.min_y) / span_y, 0.0, 1.0) } else { 0.5 }
-                fgb_hilbert_2d((nx * 65535.0).to_u32(), (ny * 65535.0).to_u32())
+                let nx = if span_x > 0.0 && std.f64.is_finite(span_x) { std.f64.clamp((cx - ext.min_x) / span_x, 0.0, 1.0) } else { 0.5 }
+                let ny = if span_y > 0.0 && std.f64.is_finite(span_y) { std.f64.clamp((cy - ext.min_y) / span_y, 0.0, 1.0) } else { 0.5 }
+                let gx = if std.f64.is_finite(nx) { std.f64.to_u32_sat(nx * 65535.0) } else { 0u32 }
+                let gy = if std.f64.is_finite(ny) { std.f64.to_u32_sat(ny * 65535.0) } else { 0u32 }
+                fgb_hilbert_2d(gx, gy)
             } else {
                 0u32
             }
@@ -1262,15 +1274,18 @@ pub fn to_flatgeobuf_indexed_bytes(layer: VectorLayer, node_size: u16) -> Vec<u8
         }
         order.push((key, i))
     }
-    // Insertion sort by Hilbert key (stable, small overhead)
-    for i in 1u64..order.len() {
-        let cur = order[i]
-        let j = i
-        while j > 0 && order[j - 1].0 > cur.0 {
-            order[j] = order[j - 1]
-            j -= 1
+    order.sort_by { a, b =>
+        if a.0 < b.0 {
+            Ordering.Less
+        } else if a.0 > b.0 {
+            Ordering.Greater
+        } else if a.1 < b.1 {
+            Ordering.Less
+        } else if a.1 > b.1 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
         }
-        order[j] = cur
     }
 
     let feat_bytes = std.bytes.Bytes.new()
@@ -1281,21 +1296,31 @@ pub fn to_flatgeobuf_indexed_bytes(layer: VectorLayer, node_size: u16) -> Vec<u8
         let fbuf = fgb_build_feature_buf(feat, cols)
         feat_bytes.push_bytes(fbuf.view_of())
         let bb = if feat.geometry is .Some(g) {
-            Geometry.bounds(g) ?? Bounds2 { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+            Geometry.bounds(g) ?? Bounds2 {
+                min_x: std.f64.INFINITY,
+                min_y: std.f64.INFINITY,
+                max_x: std.f64.NEG_INFINITY,
+                max_y: std.f64.NEG_INFINITY,
+            }
         } else {
-            Bounds2 { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+            Bounds2 {
+                min_x: std.f64.INFINITY,
+                min_y: std.f64.INFINITY,
+                max_x: std.f64.NEG_INFINITY,
+                max_y: std.f64.NEG_INFINITY,
+            }
         }
         leaves.push(FgbTreeNode {
             min_x: bb.min_x, min_y: bb.min_y, max_x: bb.max_x, max_y: bb.max_y, offset: rel_off
         })
     }
 
-    let tree_bytes = fgb_build_rtree_bytes(move leaves, node_size)
+    let tree_bytes = fgb_build_rtree_bytes(move leaves, effective_ns)
     let out = std.bytes.Bytes.new()
     for mb in FGB_MAGIC {
         out.push_byte(mb)
     }
-    let hbuf = fgb_build_header_buf(layer, cols, hdr_gtype, node_size)
+    let hbuf = fgb_build_header_buf(layer, cols, hdr_gtype, effective_ns)
     out.push_bytes(hbuf.view_of())
     out.push_bytes(tree_bytes.view_of())
     out.push_bytes(feat_bytes.view_of())
