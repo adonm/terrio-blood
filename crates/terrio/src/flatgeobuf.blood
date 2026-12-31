@@ -148,6 +148,16 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
             }
             return .Some(.MultiPolygon(polys))
         }
+        if gtype == 7 {
+            let geoms: Vec<Geometry> = []
+            for i in 0u64..cnt {
+                let ptbl = fb_indirect(buf, vp + 4 + i * 4)?
+                if fgb_parse_geometry(buf, ptbl, 0, depth + 1)? is .Some(child) {
+                    geoms.push(child)
+                }
+            }
+            return .Some(.GeometryCollection(geoms))
+        }
     }
 
     let xy: Vec<Point2> = []
@@ -495,13 +505,14 @@ priv fn fgb_build_geometry_table(mut b: std.bytes.Bytes, g: Geometry) -> u64 {
         .MultiPoint(_) => 4
         .MultiLineString(_) => 5
         .MultiPolygon(_) => 6
+        .GeometryCollection(_) => 7
     }
     // Write vtable (8 slots: 0..=7 -> 4 + 8*2 = 20 bytes)
     fb_align(mut b, 4)
     let vtable_pos = b.len()
     let has_ends = g is .Polygon(_) || g is .MultiLineString(_)
-    let has_xy = !(g is .MultiPolygon(_))
-    let has_parts = g is .MultiPolygon(_)
+    let has_xy = !(g is .MultiPolygon(_) || g is .GeometryCollection(_))
+    let has_parts = g is .MultiPolygon(_) || g is .GeometryCollection(_)
 
     // Table layout (starting at table_pos):
     //   +0: soffset_t vtable (i32 = table_pos - vtable_pos)
@@ -571,6 +582,21 @@ priv fn fgb_build_geometry_table(mut b: std.bytes.Bytes, g: Geometry) -> u64 {
             }
             for i in 0u64..polys.len() {
                 let child_pos = fgb_build_geometry_table(mut b, .Polygon(polys[i].clone()))
+                fb_patch_u32(mut b, slot_refs[i], (child_pos - slot_refs[i]).to_u32())
+            }
+        }
+        .GeometryCollection(geoms) => {
+            fb_align(mut b, 4)
+            let pvec_pos = b.len()
+            fb_patch_u32(mut b, parts_ref, (pvec_pos - parts_ref).to_u32())
+            b.push_u32_le(geoms.len().to_u32())
+            let slot_refs: Vec<u64> = []
+            for _ in 0u64..geoms.len() {
+                slot_refs.push(b.len())
+                b.push_u32_le(0)
+            }
+            for i in 0u64..geoms.len() {
+                let child_pos = fgb_build_geometry_table(mut b, geoms[i])
                 fb_patch_u32(mut b, slot_refs[i], (child_pos - slot_refs[i]).to_u32())
             }
         }
@@ -819,6 +845,7 @@ pub fn to_flatgeobuf_bytes(layer: VectorLayer) -> Vec<u8> {
                 .MultiPoint(_) => 4
                 .MultiLineString(_) => 5
                 .MultiPolygon(_) => 6
+                .GeometryCollection(_) => 7
             }
             if hdr_gtype == 0 {
                 hdr_gtype = t

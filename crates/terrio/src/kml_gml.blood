@@ -86,7 +86,7 @@ priv fn parse_kml_coords(raw: str) -> Vec<Point2> fails { TerrioError } {
     pts
 }
 
-priv fn combine_geometries(geoms: Vec<Geometry>) -> Option<Geometry> fails { TerrioError } {
+priv fn combine_geometries(geoms: Vec<Geometry>) -> Option<Geometry> {
     if geoms.len() == 0 { return .None }
     if geoms.len() == 1 { return .Some(geoms[0].clone()) }
     let all_pts = true
@@ -118,7 +118,7 @@ priv fn combine_geometries(geoms: Vec<Geometry>) -> Option<Geometry> fails { Ter
         }
         return .Some(.MultiPolygon(ps))
     }
-    fail TerrioError.Unsupported { feature: "heterogeneous GeometryCollection / mixed MultiGeometry" }
+    .Some(.GeometryCollection(geoms.clone()))
 }
 
 /// Parse a KML 2.2 document string into a `VectorLayer` (WGS 84 / `EPSG:4326`).
@@ -240,7 +240,7 @@ pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             } else if tag == "Point" || tag == "LineString" {
                                 cur_geom_kind = ""
                             } else if tag == "Placemark" {
-                                let geom = combine_geometries(std.mem.take(mut pm_geoms))?
+                                let geom = combine_geometries(std.mem.take(mut pm_geoms))
                                 features.push(Feature {
                                     id: .Some(next_fid)
                                     geometry: geom
@@ -314,6 +314,11 @@ priv fn push_kml_geom(mut out: str, g: Geometry) {
         .MultiPolygon(polys) => {
             out.push("<MultiGeometry>")
             for rings in polys { push_kml_geom(mut out, .Polygon(rings.clone())) }
+            out.push("</MultiGeometry>")
+        }
+        .GeometryCollection(geoms) => {
+            out.push("<MultiGeometry>")
+            for child in geoms { push_kml_geom(mut out, child) }
             out.push("</MultiGeometry>")
         }
     }
@@ -575,7 +580,7 @@ pub fn parse_gml_layer(text: str, layer_name: str) -> VectorLayer fails { Terrio
                             }
                             if member_depth > 0 { member_depth -= 1 }
                             if member_depth == 0 {
-                                let geom = combine_geometries(std.mem.take(mut feat_geoms))?
+                                let geom = combine_geometries(std.mem.take(mut feat_geoms))
                                 features.push(Feature {
                                     id: .Some(next_fid)
                                     geometry: geom
@@ -660,6 +665,15 @@ priv fn push_gml_geom(mut out: str, g: Geometry, srs_attr: str) {
                 out.push("</gml:surfaceMember>")
             }
             out.push("</gml:MultiSurface>")
+        }
+        .GeometryCollection(geoms) => {
+            out.push("<gml:MultiGeometry$srs_attr>")
+            for child in geoms {
+                out.push("<gml:geometryMember>")
+                push_gml_geom(mut out, child, "")
+                out.push("</gml:geometryMember>")
+            }
+            out.push("</gml:MultiGeometry>")
         }
     }
 }

@@ -618,7 +618,8 @@ test "GeoParquet, FlatGeobuf, KML, and GML round-trip with attributes and CRS" {
     assert kc.features[0].properties.get_view("name") is .Some(cn) && FieldValue.to_text(cn.to_owned()) == "A &amp; B"
 
     let kml_mixed = "<kml><Document><Placemark><MultiGeometry><Point><coordinates>1,2</coordinates></Point><LineString><coordinates>0,0 1,1</coordinates></LineString></MultiGeometry></Placemark></Document></kml>"
-    assert (try parse_kml_layer(kml_mixed, "m")).is_err()
+    let km = parse_kml_layer(kml_mixed, "m")?
+    assert km.features.len() == 1 && km.features[0].geometry is .Some(.GeometryCollection(parts)) && parts.len() == 2
 
     let gml_prop = "<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:t=\"http://t\"><gml:featureMember><t:F><t:coordinates>note_val</t:coordinates><t:geometry><gml:Point><gml:pos>10 20</gml:pos></gml:Point></t:geometry></t:F></gml:featureMember></gml:FeatureCollection>"
     let gp = parse_gml_layer(gml_prop, "p")?
@@ -777,4 +778,64 @@ test "LAZ Point10 compression, COPC octree hierarchy, multi-chunk Zarr v2/v3, an
     assert bad_order.unsupported_codec is .Some(_)
     let bad_filter = parse_zarr_v2_meta("{\"zarr_format\":2,\"shape\":[2,2],\"chunks\":[2,2],\"dtype\":\"<f4\",\"compressor\":null,\"order\":\"C\",\"filters\":[{\"id\":\"delta\"}]}")?
     assert bad_filter.unsupported_codec is .Some(_)
+}
+
+test "GeometryCollection round-trips across WKT, WKB, GeoJSON, FlatGeobuf, KML, GML, and planar ops" {
+    let pt = Geometry.Point(Point2 { x: 1.0, y: 2.0 })
+    let line = Geometry.LineString([Point2 { x: 0.0, y: 0.0 }, Point2 { x: 3.0, y: 4.0 }])
+    let poly = Geometry.Polygon([[
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 2.0, y: 0.0 },
+        Point2 { x: 2.0, y: 2.0 },
+        Point2 { x: 0.0, y: 2.0 },
+        Point2 { x: 0.0, y: 0.0 },
+    ]])
+    let gc = Geometry.GeometryCollection([pt, line, poly])
+    assert Geometry.type_name(gc) == "GeometryCollection"
+    assert Geometry.is_valid(gc)
+    assert_near(Geometry.area(gc), 4.0, 1e-9)
+    assert_near(Geometry.length(gc), 13.0, 1e-9)
+    if Geometry.bounds(gc) is .Some(b) {
+        assert_near(b.min_x, 0.0, 1e-9)
+        assert_near(b.max_x, 3.0, 1e-9)
+        assert_near(b.min_y, 0.0, 1e-9)
+        assert_near(b.max_y, 4.0, 1e-9)
+    } else { assert false }
+
+    // WKT & WKB round-trips
+    let wkt = to_wkt_geom(gc)
+    assert wkt.starts_with("GEOMETRYCOLLECTION (")
+    let gc_wkt = parse_wkt_geom(wkt)?
+    assert gc_wkt is .GeometryCollection(v) && v.len() == 3
+
+    let wkb = to_wkb_geom(gc)
+    let gc_wkb = parse_wkb_geom(wkb.view_of())?
+    assert gc_wkb is .GeometryCollection(v) && v.len() == 3
+
+    // GeoJSON, FlatGeobuf, KML, GML round-trips
+    let layer = VectorLayer {
+        name: "mixed"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(gc), properties: Map.new() }]
+    }
+    let gj = to_geojson(layer)
+    let gj_rt = parse_geojson(gj, "mixed")?
+    assert gj_rt.features.len() == 1 && gj_rt.features[0].geometry is .Some(.GeometryCollection(_))
+
+    let fgb = to_flatgeobuf_bytes(layer)
+    let fgb_rt = parse_flatgeobuf_bytes(fgb.view_of(), "mixed")?
+    assert fgb_rt.features.len() == 1 && fgb_rt.features[0].geometry is .Some(.GeometryCollection(_))
+
+    let kml = to_kml_layer(layer)
+    let kml_rt = parse_kml_layer(kml, "mixed")?
+    assert kml_rt.features.len() == 1 && kml_rt.features[0].geometry is .Some(.GeometryCollection(_))
+
+    let gml = to_gml_layer(layer)
+    let gml_rt = parse_gml_layer(gml, "mixed")?
+    assert gml_rt.features.len() == 1 && gml_rt.features[0].geometry is .Some(.GeometryCollection(_))
+
+    // Reproject + clip_bounds + simplify
+    let reproj = VectorLayer.reproject(layer, "EPSG:3857")?
+    assert reproj.features[0].geometry is .Some(.GeometryCollection(_))
+    assert Geometry.clip_bounds(gc_wkt, Bounds2 { min_x: 0.0, min_y: 0.0, max_x: 2.0, max_y: 2.0 }).is_some()
 }

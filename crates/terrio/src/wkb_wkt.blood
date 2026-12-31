@@ -68,6 +68,18 @@ pub fn to_wkt_geom(g: Geometry) -> str {
             }
             out.push(")")
         }
+        .GeometryCollection(geoms) => {
+            if geoms.is_empty() {
+                out.push("GEOMETRYCOLLECTION EMPTY")
+            } else {
+                out.push("GEOMETRYCOLLECTION (")
+                for i in 0u64..geoms.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(to_wkt_geom(geoms[i]))
+                }
+                out.push(")")
+            }
+        }
     }
     out
 }
@@ -173,6 +185,16 @@ pub fn parse_wkt_geom(raw: str) -> Geometry fails { TerrioError } {
         }
         return .MultiPolygon(polys)
     }
+    if head.starts_with("GEOMETRYCOLLECTION") {
+        let geoms: Vec<Geometry> = []
+        for part in split_top_level(inner) {
+            let trimmed = part.trim()
+            if !trimmed.is_empty() {
+                geoms.push(parse_wkt_geom(trimmed)?)
+            }
+        }
+        return .GeometryCollection(geoms)
+    }
     fail TerrioError.Unsupported { feature: "WKT geometry type `$head`" }
 }
 
@@ -229,6 +251,13 @@ priv fn wkb_write_geom(mut b: std.bytes.Bytes, g: Geometry) {
             b.push_u32_le(polys.len().to_u32())
             for rings in polys {
                 wkb_write_geom(mut b, .Polygon(rings.clone()))
+            }
+        }
+        .GeometryCollection(geoms) => {
+            b.push_u32_le(7)
+            b.push_u32_le(geoms.len().to_u32())
+            for child in geoms {
+                wkb_write_geom(mut b, child)
             }
         }
     }
@@ -366,6 +395,20 @@ priv fn wkb_parse_at(b: [u8], start: u64, depth: u64) -> (Geometry, u64) fails {
                 pos = next
             }
             (.MultiPolygon(polys), pos)
+        }
+        7 => {
+            let n = wkb_u32(b, pos, le)?.to_u64()
+            pos += 4
+            if n > 10_000_000 || n > (b.len() - pos) / 5 {
+                fail TerrioError.Format { message: "WKB geometrycollection count out of bounds" }
+            }
+            let geoms: Vec<Geometry> = []
+            for _ in 0u64..n {
+                let (sub, next) = wkb_parse_at(b, pos, depth + 1)?
+                geoms.push(sub)
+                pos = next
+            }
+            (.GeometryCollection(geoms), pos)
         }
         _ => fail TerrioError.Unsupported { feature: "WKB geometry type $gtype" }
     }
