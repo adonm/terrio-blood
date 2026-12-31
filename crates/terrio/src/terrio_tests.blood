@@ -1198,6 +1198,62 @@ test "GeometryCollection round-trips across WKT, WKB, GeoJSON, FlatGeobuf, KML, 
     assert gml_direct_rt.features[0].geometry is .Some(.GeometryCollection(dgv)) && dgv.len() == 2
     assert gml_direct_rt.features[0].properties.len() == 0
 
+    // Adversarial FlatGeobuf aliased-offset DAG (4^11 = 4.19M logical nodes in <1 KB) hits node budget
+    let dag = std.bytes.Bytes.new()
+    let prev_slots: Vec<u64> = []
+    let root_tbl: u64 = 0
+    for lvl in 0u64..12 {
+        fb_align(mut dag, 4)
+        let vt = dag.len()
+        dag.push_u16_le(20)
+        dag.push_u16_le(20)
+        dag.push_u16_le(0)
+        dag.push_u16_le(0)
+        dag.push_u16_le(0)
+        dag.push_u16_le(0)
+        dag.push_u16_le(0)
+        dag.push_u16_le(0)
+        dag.push_u16_le(4)
+        dag.push_u16_le(if lvl < 11 { 16 } else { 0 })
+        let tbl = dag.len()
+        if lvl == 0 { root_tbl = tbl }
+        for sr in prev_slots {
+            fb_patch_u32(mut dag, sr, (tbl - sr).to_u32())
+        }
+        prev_slots = []
+        dag.push_u32_le((tbl - vt).to_u32())
+        dag.push_byte(7)
+        dag.push_byte(0)
+        dag.push_byte(0)
+        dag.push_byte(0)
+        dag.push_u32_le(0)
+        dag.push_u32_le(0)
+        let pref = dag.len()
+        dag.push_u32_le(0)
+        if lvl < 11 {
+            let pv = dag.len()
+            fb_patch_u32(mut dag, pref, (pv - pref).to_u32())
+            dag.push_u32_le(4)
+            for _ in 0u64..4 {
+                prev_slots.push(dag.len())
+                dag.push_u32_le(0)
+            }
+        }
+    }
+    let dag_vec = std.bytes.Bytes.into_vec(move dag)
+    let dag_budget: u64 = 4_096
+    assert (try fgb_parse_geometry(dag_vec.view_of(), root_tbl, 7, 0, mut dag_budget)).is_err()
+
+    // Indexed FlatGeobuf bbox query works with GeometryCollection features
+    let idx_fgb = to_flatgeobuf_indexed_bytes(layer, 4u16)
+    let idx_hit = parse_flatgeobuf_bbox_bytes(idx_fgb.view_of(), "mixed", Bounds2 { min_x: 0.5, min_y: 0.5, max_x: 1.5, max_y: 1.5 })?
+    assert idx_hit.features.len() == 1 && idx_hit.features[0].geometry is .Some(.GeometryCollection(_))
+
+    // GML MultiPoint with mismatched child falls back to GeometryCollection instead of dropping it
+    let gml_mismatch = "<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:t=\"http://t\"><gml:featureMember><t:F><gml:MultiPoint><gml:pointMember><gml:Point><gml:pos>1 2</gml:pos></gml:Point></gml:pointMember><gml:pointMember><gml:LineString><gml:posList>0 0 1 1</gml:posList></gml:LineString></gml:pointMember></gml:MultiPoint></t:F></gml:featureMember></gml:FeatureCollection>"
+    let gml_mm_rt = parse_gml_layer(gml_mismatch, "mm")?
+    assert gml_mm_rt.features.len() == 1 && gml_mm_rt.features[0].geometry is .Some(.GeometryCollection(mmv)) && mmv.len() == 2
+
     // ESRI Shapefile cleanly rejects GeometryCollection
     provide { std.sys.MemFs } {
         assert (try write_shapefile("/gc.shp", layer)).is_err()

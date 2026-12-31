@@ -374,7 +374,8 @@ priv fn fgb_parse_feature_at(
     }
     let geom: Option<Geometry> = if fb_field_pos(fbuf, froot, 0)? is .Some(gp) {
         let gtbl = fb_indirect(fbuf, gp)?
-        fgb_parse_geometry(fbuf, gtbl, hdr_gtype, 0)?
+        let budget: u64 = 1_000_000
+        fgb_parse_geometry(fbuf, gtbl, hdr_gtype, 0, mut budget)?
     } else {
         .None
     }
@@ -391,10 +392,14 @@ priv fn fgb_parse_feature_at(
     (Feature { id: .Some(fid), geometry: geom, properties: props }, start + fsize)
 }
 
-priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) -> Option<Geometry> fails { TerrioError } {
+priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64, mut budget: u64) -> Option<Geometry> fails { TerrioError } {
     if depth > 16 {
         fail TerrioError.Format { message: "FlatGeobuf geometry nesting too deep" }
     }
+    if budget == 0 {
+        fail TerrioError.Format { message: "FlatGeobuf geometry node budget exceeded" }
+    }
+    budget -= 1
     let gtype: u8 = if fb_field_pos(buf, tbl, 6)? is .Some(tp) { buf[tp] } else { default_type }
     if gtype == 0 {
         gtype = default_type
@@ -411,7 +416,7 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
             let polys: Vec<Vec<Vec<Point2>>> = []
             for i in 0u64..cnt {
                 let ptbl = fb_indirect(buf, vp + 4 + i * 4)?
-                if fgb_parse_geometry(buf, ptbl, 3, depth + 1)? is .Some(.Polygon(rings)) {
+                if fgb_parse_geometry(buf, ptbl, 3, depth + 1, mut budget)? is .Some(.Polygon(rings)) {
                     polys.push(rings)
                 }
             }
@@ -421,7 +426,7 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
             let geoms: Vec<Geometry> = []
             for i in 0u64..cnt {
                 let ptbl = fb_indirect(buf, vp + 4 + i * 4)?
-                if fgb_parse_geometry(buf, ptbl, 0, depth + 1)? is .Some(child) {
+                if fgb_parse_geometry(buf, ptbl, 0, depth + 1, mut budget)? is .Some(child) {
                     geoms.push(child)
                 }
             }
@@ -461,6 +466,7 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
         1 => if xy.len() >= 1 { .Some(.Point(xy[0])) } else { .None }
         2 => .Some(.LineString(xy))
         3 => {
+            let has_xy = xy.len() > 0
             let rings: Vec<Vec<Point2>> = []
             if ends.len() == 0 {
                 if xy.len() >= 4 { rings.push(xy) }
@@ -476,7 +482,7 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
                     prev = e
                 }
             }
-            .Some(.Polygon(rings))
+            if rings.len() == 0 && has_xy { .None } else { .Some(.Polygon(rings)) }
         }
         4 => .Some(.MultiPoint(xy))
         5 => {

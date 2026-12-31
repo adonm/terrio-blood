@@ -131,9 +131,10 @@ priv fn push_to_geom_scope(mut stack: Vec<Vec<Geometry>>, mut top: Vec<Geometry>
 }
 
 /// Parse a KML 2.2 document string into a `VectorLayer` (WGS 84 / `EPSG:4326`).
-/// KML uses `<MultiGeometry>` for both `Multi*` types and `GeometryCollection`: homogeneous
-/// multi-element `<MultiGeometry>` maps to `MultiPoint`/`MultiLineString`/`MultiPolygon`,
-/// while empty, heterogeneous, and nested `<MultiGeometry>` elements decode as `GeometryCollection`.
+/// KML uses `<MultiGeometry>` for both `Multi*` types and `GeometryCollection`: a top-level
+/// single-child `<MultiGeometry>` collapses to its inner geometry and a homogeneous multi-element
+/// `<MultiGeometry>` maps to `MultiPoint`/`MultiLineString`/`MultiPolygon`, while empty,
+/// heterogeneous, and nested `<MultiGeometry>` elements decode as `GeometryCollection`.
 pub fn parse_kml_layer(text: str, layer_name: str) -> VectorLayer fails { TerrioError } {
     let sc = xml.Scanner.new()
     sc.push(std.bytes.of_str(text).view_of())
@@ -510,24 +511,30 @@ priv fn assemble_gml_container(kind: str, move children: Vec<Geometry>) -> Geome
     }
     if kind == "MultiPoint" {
         let pts: Vec<Point2> = []
+        let all_match = true
         for g in children {
-            if g is .Point(p) { pts.push(p) }
+            if g is .Point(p) { pts.push(p) } else { all_match = false }
         }
-        return .MultiPoint(pts)
+        if all_match { return .MultiPoint(pts) }
+        return .GeometryCollection(move children)
     }
     if kind == "MultiLineString" || kind == "MultiCurve" {
         let ls: Vec<Vec<Point2>> = []
+        let all_match = true
         for g in children {
-            if g is .LineString(pts) { ls.push(pts.clone()) }
+            if g is .LineString(pts) { ls.push(pts.clone()) } else { all_match = false }
         }
-        return .MultiLineString(ls)
+        if all_match { return .MultiLineString(ls) }
+        return .GeometryCollection(move children)
     }
     if kind == "MultiPolygon" || kind == "MultiSurface" {
         let ps: Vec<Vec<Vec<Point2>>> = []
+        let all_match = true
         for g in children {
-            if g is .Polygon(rings) { ps.push(rings.clone()) }
+            if g is .Polygon(rings) { ps.push(rings.clone()) } else { all_match = false }
         }
-        return .MultiPolygon(ps)
+        if all_match { return .MultiPolygon(ps) }
+        return .GeometryCollection(move children)
     }
     .GeometryCollection(move children)
 }

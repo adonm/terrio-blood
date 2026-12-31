@@ -13,8 +13,8 @@
 | **Vector** | GeoParquet v1.1.0 (`.parquet`, `.geoparquet`) | Yes | Yes | WKB geometry column, `"geo"` metadata, Snappy/ZSTD/GZIP/Uncompressed codecs via `parquet` + `snappy` |
 | **Vector** | FlatGeobuf v3 (`.fgb`) | Yes | Yes | FlatBuffers Header and Features with CRS, typed properties, and R-tree index skip on read |
 | **Vector** | OGC GeoPackage (`.gpkg`) | Yes | Yes | Pure-Blood SQLite via `bsqlite` (`gpkg_spatial_ref_sys`, `gpkg_contents`, `gpkg_geometry_columns`, `GP` WKB blobs) |
-| **Vector** | ESRI Shapefile (`.shp`, `.shx`, `.dbf`, `.prj`) | Yes | Yes | Pure-Blood geometry, index, dBASE attributes, and WKT1 `.prj` |
-| **Vector** | KML 2.2 (`.kml`) & GML 3.2 (`.gml`) | Yes | Yes | Streaming XML parser and escaped serializer via `xml` (supports `MultiGeometry` and heterogeneous/nested `GeometryCollection`; homogeneous KML `<MultiGeometry>` maps to the corresponding `Multi*` type) |
+| **Vector** | ESRI Shapefile (`.shp`, `.shx`, `.dbf`, `.prj`) | Yes | Yes | Pure-Blood geometry, index, dBASE attributes, and WKT1 `.prj` (`GeometryCollection` returns `Unsupported`) |
+| **Vector** | KML 2.2 (`.kml`) & GML 3.2 (`.gml`) | Yes | Yes | Streaming XML parser and escaped serializer via `xml` (supports `MultiGeometry` and heterogeneous/nested `GeometryCollection`; top-level single-child or homogeneous KML `<MultiGeometry>` collapses to its inner or `Multi*` type) |
 | **Vector** | CSV (WKT or `lon`/`lat` columns) | Yes | Yes | Automatic coordinate or WKT column detection |
 | **Geometry** | OGC WKT & ISO/EWKB WKB | Yes | Yes | Point, LineString, Polygon, MultiPoint, MultiLineString, MultiPolygon, GeometryCollection |
 | **Point Cloud** | LAS 1.2 to 1.4 & LAZ / COPC | Yes | Yes | Header, VLR CRS (WKT 2112 & GeoKeys 34735-34737), and COPC info/octree hierarchy for standard files; Point10 arithmetic-coded LAZ chunks use a tagged `terrio-blood` Point10 codec |
