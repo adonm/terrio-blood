@@ -122,6 +122,275 @@ priv fn fgb_tree_bytes(num_items: u64, node_size: u64) -> u64 fails { TerrioErro
     total_nodes * 40
 }
 
+@derive(Copy)
+priv struct FgbTreeNode {
+    min_x: f64
+    min_y: f64
+    max_x: f64
+    max_y: f64
+    offset: u64
+}
+
+/// Compute top-down level ranges `(start_node_idx, end_node_idx)` for a FlatGeobuf v3 packed R-tree
+/// (root level at index 0, leaf level last). Matches `fgb_tree_bytes` and FlatGeobuf `generateLevelBounds`.
+priv fn fgb_level_bounds(num_items: u64, node_size: u64) -> Vec<(u64, u64)> fails { TerrioError } {
+    if node_size == 0 || num_items == 0 {
+        return []
+    }
+    if num_items > 50_000_000 {
+        fail TerrioError.Format { message: "FlatGeobuf index item count $num_items exceeds limit" }
+    }
+    let ns = if node_size < 2 { 2 } else { node_size }
+    let n = num_items
+    let counts: Vec<u64> = [n]
+    let total: u64 = n
+    loop {
+        let rem = n % ns
+        n = (n / ns) + (if rem != 0 { 1 } else { 0 })
+        if total > 100_000_000 - n {
+            fail TerrioError.Format { message: "FlatGeobuf index tree too large" }
+        }
+        total += n
+        counts.push(n)
+        if n == 1 { break }
+    }
+    let bounds: Vec<(u64, u64)> = Vec.with_capacity(counts.len())
+    let off: u64 = 0
+    let k = counts.len()
+    while k > 0 {
+        k -= 1
+        let cnt = counts[k]
+        bounds.push((off, off + cnt))
+        off += cnt
+    }
+    bounds
+}
+
+priv fn bounds_intersects_raw(
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    q: Bounds2,
+) -> bool {
+    min_x <= max_x
+        && min_y <= max_y
+        && q.min_x <= q.max_x
+        && q.min_y <= q.max_y
+        && max_x >= q.min_x
+        && min_x <= q.max_x
+        && max_y >= q.min_y
+        && min_y <= q.max_y
+}
+
+/// Traverse a FlatGeobuf v3 packed Hilbert R-tree and return matching `(feature_byte_offset, feature_id)`
+/// pairs (offsets relative to the start of the feature section; 1-based `feature_id` in file order).
+priv fn fgb_search_rtree(
+    tree: [u8],
+    num_items: u64,
+    node_size: u64,
+    q: Bounds2,
+) -> Vec<(u64, i64)> fails { TerrioError } {
+    let bounds = fgb_level_bounds(num_items, node_size)?
+    if bounds.is_empty() {
+        return []
+    }
+    let ns = if node_size < 2 { 2 } else { node_size }
+    let leaf_lvl = bounds.len() - 1
+    let leaf_start = bounds[leaf_lvl].0
+    let matched: Vec<(u64, i64)> = []
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    let max_visits = bounds[leaf_lvl].1 + 16
+    let visits: u64 = 0
+    while !stack.is_empty() && visits < max_visits {
+        let .Ok((lvl, start_idx)) = try stack.pop() else { break }
+        if lvl >= bounds.len() { continue }
+        let lvl_end = bounds[lvl].1
+        if start_idx >= lvl_end { continue }
+        let batch_end = std.num.min(start_idx + ns, lvl_end)
+        for ni in start_idx..batch_end {
+            visits += 1
+            let off = ni * 40
+            if off + 40 > tree.len() { break }
+            let nmin_x = fb_f64(tree, off)?
+            let nmin_y = fb_f64(tree, off + 8)?
+            let nmax_x = fb_f64(tree, off + 16)?
+            let nmax_y = fb_f64(tree, off + 24)?
+            if !bounds_intersects_raw(nmin_x, nmin_y, nmax_x, nmax_y, q) {
+                continue
+            }
+            let node_off = fb_u64(tree, off + 32)?
+            if lvl == leaf_lvl {
+                let fid = (ni - leaf_start + 1).to_i64()
+                matched.push((node_off, fid))
+            } else {
+                // Per FlatGeobuf v3 PackedRTree, internal node offsets are absolute child node indices.
+                let next_lvl = lvl + 1
+                let next_start = bounds[next_lvl].0
+                let next_end = bounds[next_lvl].1
+                if node_off >= next_start && node_off < next_end {
+                    stack.push((next_lvl, node_off))
+                } else {
+                    fail TerrioError.Format { message: "FlatGeobuf spatial index child offset out of bounds" }
+                }
+            }
+        }
+    }
+    if !stack.is_empty() {
+        fail TerrioError.Format { message: "FlatGeobuf spatial index traversal limit exceeded" }
+    }
+    // Sort and deduplicate feature offsets ascending for deterministic sequential read order
+    if matched.len() > 1 {
+        matched.sort_by { a, b =>
+            if a.0 < b.0 {
+                Ordering.Less
+            } else if a.0 > b.0 {
+                Ordering.Greater
+            } else if a.1 < b.1 {
+                Ordering.Less
+            } else if a.1 > b.1 {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+        let dedup: Vec<(u64, i64)> = Vec.with_capacity(matched.len())
+        dedup.push(matched[0])
+        for i in 1u64..matched.len() {
+            if matched[i].0 != matched[i - 1].0 {
+                dedup.push(matched[i])
+            }
+        }
+        return dedup
+    }
+    matched
+}
+
+/// 2D Hilbert curve index on a 16-bit grid (`0..=65535`) for spatial feature ordering.
+priv fn fgb_hilbert_2d(x_in: u32, y_in: u32) -> u32 {
+    let x = x_in & 65535u32
+    let y = y_in & 65535u32
+    // Standard iterative 16-bit Hilbert distance
+    let rx: u32 = 0u32
+    let ry: u32 = 0u32
+    let dist: u32 = 0u32
+    let px = x
+    let py = y
+    let step: u32 = 32768u32
+    while step > 0u32 {
+        rx = if (px & step) != 0u32 { 1u32 } else { 0u32 }
+        ry = if (py & step) != 0u32 { 1u32 } else { 0u32 }
+        dist += step * step * ((3u32 * rx) ^ ry)
+        if ry == 0u32 {
+            if rx == 1u32 {
+                px = 65535u32 - px
+                py = 65535u32 - py
+            }
+            let tmp = px
+            px = py
+            py = tmp
+        }
+        step = step >> 1u32
+    }
+    dist
+}
+
+priv fn fgb_build_rtree_bytes(move leaf_nodes: Vec<FgbTreeNode>, node_size: u16) -> Vec<u8> {
+    if leaf_nodes.is_empty() || node_size == 0u16 {
+        return []
+    }
+    let ns = std.num.max(node_size.to_u64(), 2)
+    let levels: Vec<Vec<FgbTreeNode>> = [leaf_nodes]
+    loop {
+        let prev = levels[levels.len() - 1]
+        let next_lvl: Vec<FgbTreeNode> = []
+        let i: u64 = 0
+        while i < prev.len() {
+            let end = std.num.min(i + ns, prev.len())
+            let mn_x = prev[i].min_x
+            let mn_y = prev[i].min_y
+            let mx_x = prev[i].max_x
+            let mx_y = prev[i].max_y
+            for j in (i + 1)..end {
+                mn_x = std.f64.min(mn_x, prev[j].min_x)
+                mn_y = std.f64.min(mn_y, prev[j].min_y)
+                mx_x = std.f64.max(mx_x, prev[j].max_x)
+                mx_y = std.f64.max(mx_y, prev[j].max_y)
+            }
+            next_lvl.push(FgbTreeNode { min_x: mn_x, min_y: mn_y, max_x: mx_x, max_y: mx_y, offset: i })
+            i = end
+        }
+        let done = next_lvl.len() == 1
+        levels.push(move next_lvl)
+        if done { break }
+    }
+    let nlvls = levels.len()
+    // Compute top-down node offsets so internal nodes point to absolute child node indices
+    let lvl_starts: Vec<u64> = Vec.filled(nlvls, 0)
+    let acc: u64 = 0
+    let li = nlvls
+    while li > 0 {
+        li -= 1
+        lvl_starts[li] = acc
+        acc += levels[li].len()
+    }
+    let out = std.bytes.Bytes.new()
+    let lv = nlvls
+    while lv > 0 {
+        lv -= 1
+        let is_leaf = lv == 0
+        let child_base = if is_leaf { 0u64 } else { lvl_starts[lv - 1] }
+        for node in levels[lv] {
+            out.push_u64_le(std.f64.to_bits(node.min_x))
+            out.push_u64_le(std.f64.to_bits(node.min_y))
+            out.push_u64_le(std.f64.to_bits(node.max_x))
+            out.push_u64_le(std.f64.to_bits(node.max_y))
+            let abs_off = if is_leaf { node.offset } else { child_base + node.offset }
+            out.push_u64_le(abs_off)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fgb_parse_feature_at(
+    raw: [u8],
+    pos: u64,
+    hdr_gtype: u8,
+    cols: Vec<FgbCol>,
+    fid: i64,
+) -> (Feature, u64) fails { TerrioError } {
+    if pos + 4 > raw.len() {
+        fail TerrioError.Format { message: "FlatGeobuf feature length truncated" }
+    }
+    let fsize = fb_u32(raw, pos)?.to_u64()
+    let start = pos + 4
+    if fsize == 0 || fsize > raw.len() - start {
+        fail TerrioError.Format { message: "FlatGeobuf feature size out of bounds" }
+    }
+    let fbuf = raw[start..(start + fsize)]
+    let froot = fb_u32(fbuf, 0)?.to_u64()
+    if froot >= fbuf.len() {
+        fail TerrioError.Format { message: "FlatGeobuf invalid feature root" }
+    }
+    let geom: Option<Geometry> = if fb_field_pos(fbuf, froot, 0)? is .Some(gp) {
+        let gtbl = fb_indirect(fbuf, gp)?
+        fgb_parse_geometry(fbuf, gtbl, hdr_gtype, 0)?
+    } else {
+        .None
+    }
+    let props = if fb_field_pos(fbuf, froot, 1)? is .Some(pp) {
+        if fb_field_pos(fbuf, froot, 2)? is .Some(fcp) {
+            let fcols = fgb_parse_columns(fbuf, fcp)?
+            fgb_parse_properties(fbuf, pp, fcols)?
+        } else {
+            fgb_parse_properties(fbuf, pp, cols)?
+        }
+    } else {
+        Map.new()
+    }
+    (Feature { id: .Some(fid), geometry: geom, properties: props }, start + fsize)
+}
+
 priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) -> Option<Geometry> fails { TerrioError } {
     if depth > 16 {
         fail TerrioError.Format { message: "FlatGeobuf geometry nesting too deep" }
@@ -407,35 +676,102 @@ pub fn parse_flatgeobuf_bytes(raw: [u8], layer_name: str) -> VectorLayer fails {
     let features: Vec<Feature> = []
     let next_fid: i64 = 1
     while pos + 4 <= raw.len() {
-        let fsize = fb_u32(raw, pos)?.to_u64()
-        pos += 4
-        if fsize == 0 || fsize > raw.len() - pos {
-            fail TerrioError.Format { message: "FlatGeobuf feature size out of bounds" }
+        let (feat, next_pos) = fgb_parse_feature_at(raw, pos, hdr_gtype, cols, next_fid)?
+        pos = next_pos
+        features.push(move feat)
+        next_fid += 1
+    }
+    VectorLayer { name, crs_spec, features }
+}
+
+/// Parse only features from a FlatGeobuf v3 (`.fgb`) byte slice whose geometry bounding boxes
+/// intersect `bbox`, using the embedded Hilbert R-tree spatial index when present (and falling
+/// back to a bbox-filtered sequential scan when `index_node_size == 0`). Geometry-less features
+/// are excluded, and returned feature IDs match file-order 1-based IDs from `parse_flatgeobuf_bytes`.
+pub fn parse_flatgeobuf_bbox_bytes(raw: [u8], layer_name: str, bbox: Bounds2) -> VectorLayer fails { TerrioError } {
+    if !std.f64.is_finite(bbox.min_x) || !std.f64.is_finite(bbox.min_y)
+        || !std.f64.is_finite(bbox.max_x) || !std.f64.is_finite(bbox.max_y)
+        || bbox.min_x > bbox.max_x || bbox.min_y > bbox.max_y
+    {
+        fail TerrioError.InvalidArgument { message: "FlatGeobuf bbox must have finite coordinates with min <= max" }
+    }
+    if raw.len() < 12 {
+        fail TerrioError.Format { message: "FlatGeobuf file too short" }
+    }
+    if raw[0] != 'f' || raw[1] != 'g' || raw[2] != 'b' || raw[3] != 3 || raw[4] != 'f' || raw[5] != 'g' || raw[6] != 'b' {
+        fail TerrioError.Format { message: "invalid FlatGeobuf v3 magic bytes" }
+    }
+    let pos: u64 = 8
+    let hdr_size = fb_u32(raw, pos)?.to_u64()
+    pos += 4
+    if hdr_size < 4 || hdr_size > raw.len() - pos {
+        fail TerrioError.Format { message: "FlatGeobuf header out of bounds" }
+    }
+    let hdr_buf = raw[pos..(pos + hdr_size)]
+    pos += hdr_size
+
+    let root = fb_u32(hdr_buf, 0)?.to_u64()
+    if root >= hdr_buf.len() {
+        fail TerrioError.Format { message: "FlatGeobuf invalid header root" }
+    }
+    let name = if fb_field_pos(hdr_buf, root, 0)? is .Some(np) { fb_read_string(hdr_buf, np)? } else { layer_name.clone() }
+    let hdr_gtype: u8 = if fb_field_pos(hdr_buf, root, 2)? is .Some(gp) { hdr_buf[gp] } else { 0 }
+    let cols: Vec<FgbCol> = if fb_field_pos(hdr_buf, root, 7)? is .Some(cp) { fgb_parse_columns(hdr_buf, cp)? } else { [] }
+    let feat_count = if fb_field_pos(hdr_buf, root, 8)? is .Some(fp) { fb_u64(hdr_buf, fp)? } else { 0 }
+    let index_node_size = if fb_field_pos(hdr_buf, root, 9)? is .Some(ip) { fb_u16(hdr_buf, ip)?.to_u64() } else { 16 }
+
+    let crs_spec: Option<str> = .None
+    if fb_field_pos(hdr_buf, root, 10)? is .Some(crsp) {
+        let crs_tbl = fb_indirect(hdr_buf, crsp)?
+        let org = if fb_field_pos(hdr_buf, crs_tbl, 0)? is .Some(op) { fb_read_string(hdr_buf, op)? } else { "" }
+        let code = if fb_field_pos(hdr_buf, crs_tbl, 1)? is .Some(cp) { fb_i32(hdr_buf, cp)? } else { 0 }
+        let wkt = if fb_field_pos(hdr_buf, crs_tbl, 4)? is .Some(wp) { fb_read_string(hdr_buf, wp)? } else { "" }
+        if !org.is_empty() && code > 0 {
+            crs_spec = .Some("$org:$code")
+        } else if code > 0 {
+            crs_spec = .Some("EPSG:$code")
+        } else if !wkt.is_empty() {
+            crs_spec = .Some(wkt)
         }
-        let fbuf = raw[pos..(pos + fsize)]
-        pos += fsize
-        let froot = fb_u32(fbuf, 0)?.to_u64()
-        if froot >= fbuf.len() {
-            fail TerrioError.Format { message: "FlatGeobuf invalid feature root" }
+    }
+
+    let features: Vec<Feature> = []
+    if index_node_size > 0 && feat_count > 0 {
+        let tree_sz = fgb_tree_bytes(feat_count, index_node_size)?
+        if tree_sz > raw.len() - pos {
+            fail TerrioError.Format { message: "FlatGeobuf spatial index truncated" }
         }
-        let geom: Option<Geometry> = if fb_field_pos(fbuf, froot, 0)? is .Some(gp) {
-            let gtbl = fb_indirect(fbuf, gp)?
-            fgb_parse_geometry(fbuf, gtbl, hdr_gtype, 0)?
-        } else {
-            .None
+        let tree_slice = raw[pos..(pos + tree_sz)]
+        let feat_base = pos + tree_sz
+        let matches = fgb_search_rtree(tree_slice, feat_count, index_node_size, bbox)?
+        for (rel_off, fid) in matches {
+            if rel_off > raw.len() - feat_base {
+                fail TerrioError.Format { message: "FlatGeobuf indexed feature offset out of bounds" }
+            }
+            let (feat, _) = fgb_parse_feature_at(raw, feat_base + rel_off, hdr_gtype, cols, fid)?
+            features.push(move feat)
         }
-        let props = if fb_field_pos(fbuf, froot, 1)? is .Some(pp) {
-            if fb_field_pos(fbuf, froot, 2)? is .Some(fcp) {
-                let fcols = fgb_parse_columns(fbuf, fcp)?
-                fgb_parse_properties(fbuf, pp, fcols)?
+        return VectorLayer { name, crs_spec, features }
+    }
+
+    // Unindexed fallback: scan sequentially and filter by geometry bounds
+    let next_fid: i64 = 1
+    while pos + 4 <= raw.len() {
+        let (feat, next_pos) = fgb_parse_feature_at(raw, pos, hdr_gtype, cols, next_fid)?
+        pos = next_pos
+        next_fid += 1
+        let keep = if feat.geometry is .Some(g) {
+            if Geometry.bounds(g) is .Some(fb) {
+                bounds_intersects_raw(fb.min_x, fb.min_y, fb.max_x, fb.max_y, bbox)
             } else {
-                fgb_parse_properties(fbuf, pp, cols)?
+                false
             }
         } else {
-            Map.new()
+            false
         }
-        features.push(Feature { id: .Some(next_fid), geometry: geom, properties: props })
-        next_fid += 1
+        if keep {
+            features.push(move feat)
+        }
     }
     VectorLayer { name, crs_spec, features }
 }
@@ -670,7 +1006,7 @@ priv fn fgb_build_crs_table(mut b: std.bytes.Bytes, org: str, code: i32, name: s
     tbl
 }
 
-priv fn fgb_build_header_buf(layer: VectorLayer, cols: Vec<FgbCol>, hdr_gtype: u8) -> Vec<u8> {
+priv fn fgb_build_header_buf(layer: VectorLayer, cols: Vec<FgbCol>, hdr_gtype: u8, index_node_size: u16) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     // Byte 0..4: FlatBuffers size prefix (patched at end); byte 4..8: root table offset (relative to byte 4).
     b.push_u32_le(0)
@@ -708,7 +1044,7 @@ priv fn fgb_build_header_buf(layer: VectorLayer, cols: Vec<FgbCol>, hdr_gtype: u
     b.push_u16_le(0)                              // 6: has_tm
     b.push_u16_le(if has_cols { 16 } else { 0 })  // 7: columns (uoffset)
     b.push_u16_le(24)                             // 8: features_count (u64)
-    b.push_u16_le(32)                             // 9: index_node_size (u16 = 0)
+    b.push_u16_le(32)                             // 9: index_node_size (u16)
     b.push_u16_le(if has_crs { 36 } else { 0 })   // 10: crs (uoffset)
     // Align table start to 8 bytes so features_count at `tbl + 24` is 8-byte aligned
     fb_align(mut b, 8)
@@ -728,7 +1064,7 @@ priv fn fgb_build_header_buf(layer: VectorLayer, cols: Vec<FgbCol>, hdr_gtype: u
     b.push_u32_le(0)                         // +16: columns
     b.push_u32_le(0)                         // +20: pad for u64
     b.push_u64_le(layer.features.len())      // +24: features_count
-    b.push_u16_le(0)                         // +32: index_node_size (0 = no spatial index)
+    b.push_u16_le(index_node_size)           // +32: index_node_size
     b.push_u16_le(0)                         // +34: pad
     let crs_ref = b.len()
     b.push_u32_le(0)                         // +36: crs
@@ -833,8 +1169,7 @@ priv fn fgb_build_feature_buf(feat: Feature, cols: Vec<FgbCol>) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Encode a `VectorLayer` as a FlatGeobuf v3 (`.fgb`) binary file.
-pub fn to_flatgeobuf_bytes(layer: VectorLayer) -> Vec<u8> {
+priv fn fgb_infer_schema(layer: VectorLayer) -> (u8, Vec<FgbCol>) {
     // Infer header geometry type (0 = Unknown if mixed or empty)
     let hdr_gtype: u8 = 0
     let mixed = false
@@ -910,16 +1245,108 @@ pub fn to_flatgeobuf_bytes(layer: VectorLayer) -> Vec<u8> {
         cols.push(FgbCol { name: col_names[i].clone(), col_type: col_types[i] ?? 11 })
     }
 
+    (hdr_gtype, cols)
+}
+
+/// Encode a `VectorLayer` as an unindexed FlatGeobuf v3 (`.fgb`) binary file.
+pub fn to_flatgeobuf_bytes(layer: VectorLayer) -> Vec<u8> {
+    let (hdr_gtype, cols) = fgb_infer_schema(layer)
     let out = std.bytes.Bytes.new()
     for mb in FGB_MAGIC {
         out.push_byte(mb)
     }
-    let hbuf = fgb_build_header_buf(layer, cols, hdr_gtype)
+    let hbuf = fgb_build_header_buf(layer, cols, hdr_gtype, 0u16)
     out.push_bytes(hbuf.view_of())
 
     for feat in layer.features {
         let fbuf = fgb_build_feature_buf(feat, cols)
         out.push_bytes(fbuf.view_of())
     }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a `VectorLayer` as a FlatGeobuf v3 (`.fgb`) binary file with a Hilbert-sorted
+/// packed R-tree spatial index (`node_size`, typically `16`; pass `0` for unindexed output).
+/// Features are reordered by 2D Hilbert curve index, so input feature order and IDs are not preserved.
+pub fn to_flatgeobuf_indexed_bytes(layer: VectorLayer, node_size: u16) -> Vec<u8> {
+    if node_size == 0u16 || layer.features.is_empty() {
+        return to_flatgeobuf_bytes(layer)
+    }
+    let effective_ns: u16 = if node_size < 2u16 { 2u16 } else { node_size }
+    let (hdr_gtype, cols) = fgb_infer_schema(layer)
+    let ext = VectorLayer.bounds(layer) ?? Bounds2 { min_x: 0.0, min_y: 0.0, max_x: 1.0, max_y: 1.0 }
+    let span_x = ext.max_x - ext.min_x
+    let span_y = ext.max_y - ext.min_y
+
+    // Compute Hilbert order keys for each feature
+    let order: Vec<(u32, u64)> = Vec.with_capacity(layer.features.len())
+    for i in 0u64..layer.features.len() {
+        let key: u32 = if layer.features[i].geometry is .Some(g) {
+            if Geometry.bounds(g) is .Some(bb) {
+                let cx = 0.5 * (bb.min_x + bb.max_x)
+                let cy = 0.5 * (bb.min_y + bb.max_y)
+                let nx = if span_x > 0.0 && std.f64.is_finite(span_x) { std.f64.clamp((cx - ext.min_x) / span_x, 0.0, 1.0) } else { 0.5 }
+                let ny = if span_y > 0.0 && std.f64.is_finite(span_y) { std.f64.clamp((cy - ext.min_y) / span_y, 0.0, 1.0) } else { 0.5 }
+                let gx = if std.f64.is_finite(nx) { std.f64.to_u32_sat(nx * 65535.0) } else { 0u32 }
+                let gy = if std.f64.is_finite(ny) { std.f64.to_u32_sat(ny * 65535.0) } else { 0u32 }
+                fgb_hilbert_2d(gx, gy)
+            } else {
+                0u32
+            }
+        } else {
+            0u32
+        }
+        order.push((key, i))
+    }
+    order.sort_by { a, b =>
+        if a.0 < b.0 {
+            Ordering.Less
+        } else if a.0 > b.0 {
+            Ordering.Greater
+        } else if a.1 < b.1 {
+            Ordering.Less
+        } else if a.1 > b.1 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let feat_bytes = std.bytes.Bytes.new()
+    let leaves: Vec<FgbTreeNode> = Vec.with_capacity(order.len())
+    for (_, fi) in order {
+        let feat = layer.features[fi]
+        let rel_off = feat_bytes.len()
+        let fbuf = fgb_build_feature_buf(feat, cols)
+        feat_bytes.push_bytes(fbuf.view_of())
+        let bb = if feat.geometry is .Some(g) {
+            Geometry.bounds(g) ?? Bounds2 {
+                min_x: std.f64.INFINITY,
+                min_y: std.f64.INFINITY,
+                max_x: std.f64.NEG_INFINITY,
+                max_y: std.f64.NEG_INFINITY,
+            }
+        } else {
+            Bounds2 {
+                min_x: std.f64.INFINITY,
+                min_y: std.f64.INFINITY,
+                max_x: std.f64.NEG_INFINITY,
+                max_y: std.f64.NEG_INFINITY,
+            }
+        }
+        leaves.push(FgbTreeNode {
+            min_x: bb.min_x, min_y: bb.min_y, max_x: bb.max_x, max_y: bb.max_y, offset: rel_off
+        })
+    }
+
+    let tree_bytes = fgb_build_rtree_bytes(move leaves, effective_ns)
+    let out = std.bytes.Bytes.new()
+    for mb in FGB_MAGIC {
+        out.push_byte(mb)
+    }
+    let hbuf = fgb_build_header_buf(layer, cols, hdr_gtype, effective_ns)
+    out.push_bytes(hbuf.view_of())
+    out.push_bytes(tree_bytes.view_of())
+    out.push_bytes(feat_bytes.view_of())
     std.bytes.Bytes.into_vec(move out)
 }
