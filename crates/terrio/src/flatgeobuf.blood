@@ -123,7 +123,7 @@ priv fn fgb_tree_bytes(num_items: u64, node_size: u64) -> u64 fails { TerrioErro
 }
 
 priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) -> Option<Geometry> fails { TerrioError } {
-    if depth > 8 {
+    if depth > 16 {
         fail TerrioError.Format { message: "FlatGeobuf geometry nesting too deep" }
     }
     let gtype: u8 = if fb_field_pos(buf, tbl, 6)? is .Some(tp) { buf[tp] } else { default_type }
@@ -207,7 +207,7 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
                     prev = e
                 }
             }
-            if rings.len() == 0 { .None } else { .Some(.Polygon(rings)) }
+            .Some(.Polygon(rings))
         }
         4 => .Some(.MultiPoint(xy))
         5 => {

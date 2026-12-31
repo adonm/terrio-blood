@@ -247,6 +247,40 @@ priv fn poly_centroid_area(rings: Vec<Vec<Point2>>) -> Option<(Point2, f64)> {
     }
 }
 
+priv fn collect_point_centroid(g: Geometry) -> (f64, f64, u64) {
+    match g {
+        .Point(p) => (p.x, p.y, 1)
+        .MultiPoint(pts) => {
+            let sx = 0.0
+            let sy = 0.0
+            for p in pts {
+                sx += p.x
+                sy += p.y
+            }
+            (sx, sy, pts.len())
+        }
+        .GeometryCollection(geoms) => {
+            let sx = 0.0
+            let sy = 0.0
+            let n: u64 = 0
+            for child in geoms {
+                let (cx, cy, cn) = collect_point_centroid(child)
+                sx += cx
+                sy += cy
+                n += cn
+            }
+            (sx, sy, n)
+        }
+        _ => {
+            if Geometry.centroid(g) is .Some(c) {
+                (c.x, c.y, 1)
+            } else {
+                (0.0, 0.0, 0)
+            }
+        }
+    }
+}
+
 /// Compute planar centroid of a geometry, or `.None` if empty.
 pub fn Geometry.centroid(g: Geometry) -> Option<Point2> {
     match g {
@@ -330,9 +364,10 @@ pub fn Geometry.centroid(g: Geometry) -> Option<Point2> {
                             ly += c.y * l
                             lsum += l
                         } else {
-                            px += c.x
-                            py += c.y
-                            pn += 1
+                            let (cx, cy, cn) = collect_point_centroid(child)
+                            px += cx
+                            py += cy
+                            pn += cn
                         }
                     }
                 }

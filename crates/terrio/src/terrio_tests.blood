@@ -951,7 +951,17 @@ test "GeometryCollection round-trips across WKT, WKB, GeoJSON, FlatGeobuf, KML, 
     } else { assert false }
     assert Geometry.buffer(gc_wkt, 0.5, 8)? is .Some(.GeometryCollection(bv)) && bv.len() == 3
 
-    // Empty GeometryCollection round-trip across WKT, WKB, GeoJSON, and FlatGeobuf
+    // Point-only collection centroid weights by total point count (including MultiPoint and nesting)
+    let pts_gc = Geometry.GeometryCollection([
+        Geometry.Point(Point2 { x: 0.0, y: 0.0 }),
+        Geometry.MultiPoint([Point2 { x: 6.0, y: 0.0 }, Point2 { x: 12.0, y: 0.0 }]),
+    ])
+    if Geometry.centroid(pts_gc) is .Some(pc) {
+        assert_near(pc.x, 6.0, 1e-9)
+        assert_near(pc.y, 0.0, 1e-9)
+    } else { assert false }
+
+    // Empty GeometryCollection round-trip across WKT, WKB, GeoJSON, FlatGeobuf, KML, and GML
     let empty_gc = Geometry.GeometryCollection([])
     assert Geometry.is_valid(empty_gc)
     assert Geometry.bounds(empty_gc) is .None
@@ -971,13 +981,66 @@ test "GeometryCollection round-trips across WKT, WKB, GeoJSON, FlatGeobuf, KML, 
     assert empty_gj.features[0].geometry is .Some(.GeometryCollection(egv)) && egv.len() == 0
     let empty_fgb = parse_flatgeobuf_bytes(to_flatgeobuf_bytes(empty_layer).view_of(), "empty_gc")?
     assert empty_fgb.features[0].geometry is .Some(.GeometryCollection(efv)) && efv.len() == 0
+    let empty_kml = parse_kml_layer(to_kml_layer(empty_layer), "empty_gc")?
+    assert empty_kml.features[0].geometry is .Some(.GeometryCollection(ekv)) && ekv.len() == 0
+    let empty_gml = parse_gml_layer(to_gml_layer(empty_layer), "empty_gc")?
+    assert empty_gml.features[0].geometry is .Some(.GeometryCollection(emv)) && emv.len() == 0
 
-    // Nested GeometryCollection and depth guard in WKT and GeoJSON
+    // FlatGeobuf preserves empty Polygon members and supports depth up to 16 (matching WKT/WKB/GeoJSON)
+    let empty_poly_gc = Geometry.GeometryCollection([
+        Geometry.Polygon([]),
+        Geometry.Point(Point2 { x: 1.0, y: 2.0 }),
+    ])
+    let empty_poly_layer = VectorLayer {
+        name: "ep"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(empty_poly_gc), properties: Map.new() }]
+    }
+    let ep_fgb = parse_flatgeobuf_bytes(to_flatgeobuf_bytes(empty_poly_layer).view_of(), "ep")?
+    assert ep_fgb.features[0].geometry is .Some(.GeometryCollection(epv)) && epv.len() == 2 && epv[0] is .Polygon(_)
+
+    let deep9 = Geometry.Point(Point2 { x: 1.0, y: 2.0 })
+    for _ in 0u64..9 {
+        deep9 = Geometry.GeometryCollection([deep9])
+    }
+    let deep9_layer = VectorLayer {
+        name: "d9"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(deep9), properties: Map.new() }]
+    }
+    let d9_fgb = parse_flatgeobuf_bytes(to_flatgeobuf_bytes(deep9_layer).view_of(), "d9")?
+    assert d9_fgb.features[0].geometry is .Some(.GeometryCollection(_))
+
+    // Nested GeometryCollection across WKT, KML, and GML, plus depth guards in WKT and GeoJSON
     let nested = Geometry.GeometryCollection([
         Geometry.Point(Point2 { x: 1.0, y: 2.0 }),
         Geometry.GeometryCollection([Geometry.LineString([Point2 { x: 0.0, y: 0.0 }, Point2 { x: 3.0, y: 4.0 }])]),
     ])
-    assert parse_wkt_geom(to_wkt_geom(nested))? is .GeometryCollection(nv) && nv.len() == 2
+    assert parse_wkt_geom(to_wkt_geom(nested))? is .GeometryCollection(nv) && nv.len() == 2 && nv[1] is .GeometryCollection(_)
+    let nested_layer = VectorLayer {
+        name: "nested"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(nested), properties: Map.new() }]
+    }
+    let nested_kml = parse_kml_layer(to_kml_layer(nested_layer), "nested")?
+    assert nested_kml.features[0].geometry is .Some(.GeometryCollection(nkv)) && nkv.len() == 2 && nkv[1] is .GeometryCollection(_)
+    let nested_gml = parse_gml_layer(to_gml_layer(nested_layer), "nested")?
+    assert nested_gml.features[0].geometry is .Some(.GeometryCollection(ngv)) && ngv.len() == 2 && ngv[1] is .GeometryCollection(_)
+
+    // GML preserves explicit MultiGeometry even for single-child or homogeneous collections
+    let gml_single_layer = VectorLayer {
+        name: "single"
+        crs_spec: .Some("EPSG:4326")
+        features: [
+            Feature { id: .Some(1), geometry: .Some(.GeometryCollection([.Point(Point2 { x: 1.0, y: 2.0 })])), properties: Map.new() },
+            Feature { id: .Some(2), geometry: .Some(.GeometryCollection([.Point(Point2 { x: 1.0, y: 2.0 }), .Point(Point2 { x: 3.0, y: 4.0 })])), properties: Map.new() },
+        ]
+    }
+    let gml_single_rt = parse_gml_layer(to_gml_layer(gml_single_layer), "single")?
+    assert gml_single_rt.features.len() == 2
+    assert gml_single_rt.features[0].geometry is .Some(.GeometryCollection(gs0)) && gs0.len() == 1
+    assert gml_single_rt.features[1].geometry is .Some(.GeometryCollection(gs1)) && gs1.len() == 2
+
     let deep_wkt = "POINT (0 0)"
     let deep_gj = "{\"type\":\"Point\",\"coordinates\":[0,0]}"
     for _ in 0u64..20 {
