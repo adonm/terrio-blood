@@ -778,3 +778,58 @@ test "LAZ Point10 compression, COPC octree hierarchy, multi-chunk Zarr v2/v3, an
     let bad_filter = parse_zarr_v2_meta("{\"zarr_format\":2,\"shape\":[2,2],\"chunks\":[2,2],\"dtype\":\"<f4\",\"compressor\":null,\"order\":\"C\",\"filters\":[{\"id\":\"delta\"}]}")?
     assert bad_filter.unsupported_codec is .Some(_)
 }
+
+test "FlatGeobuf packed Hilbert R-tree indexed write and bbox query" {
+    let feats: Vec<Feature> = []
+    for row in 0u64..5 {
+        for col in 0u64..5 {
+            let x = (col * 10).to_f64()
+            let y = (row * 10).to_f64()
+            let props: Map<str, FieldValue> = Map.new()
+            props.insert("cell", .Int((row * 5 + col).to_i64()))
+            feats.push(Feature {
+                id: .Some((row * 5 + col + 1).to_i64()),
+                geometry: .Some(.Point(Point2 { x, y })),
+                properties: props,
+            })
+        }
+    }
+    let layer = VectorLayer { name: "grid", crs_spec: .Some("EPSG:4326"), features: feats }
+    let indexed = to_flatgeobuf_indexed_bytes(layer, 4u16)
+
+    // Full scan reads all 25 features cleanly
+    let full = parse_flatgeobuf_bytes(indexed.view_of(), "grid")?
+    assert full.features.len() == 25
+
+    // Spatial bbox query [15..35] x [15..35] hits exactly (20,20), (30,20), (20,30), (30,30)
+    let sub = parse_flatgeobuf_bbox_bytes(
+        indexed.view_of(),
+        "grid",
+        Bounds2 { min_x: 15.0, min_y: 15.0, max_x: 35.0, max_y: 35.0 },
+    )?
+    assert sub.features.len() == 4
+    for f in sub.features {
+        if f.geometry is .Some(.Point(p)) {
+            assert p.x >= 15.0 && p.x <= 35.0 && p.y >= 15.0 && p.y <= 35.0
+        } else {
+            assert false
+        }
+    }
+
+    // Disjoint bbox returns 0 features
+    let empty = parse_flatgeobuf_bbox_bytes(
+        indexed.view_of(),
+        "grid",
+        Bounds2 { min_x: 200.0, min_y: 200.0, max_x: 210.0, max_y: 210.0 },
+    )?
+    assert empty.features.len() == 0
+
+    // Unindexed FlatGeobuf falls back cleanly to bbox-filtered scan
+    let unindexed = to_flatgeobuf_bytes(layer)
+    let sub_u = parse_flatgeobuf_bbox_bytes(
+        unindexed.view_of(),
+        "grid",
+        Bounds2 { min_x: 15.0, min_y: 15.0, max_x: 35.0, max_y: 35.0 },
+    )?
+    assert sub_u.features.len() == 4
+}
