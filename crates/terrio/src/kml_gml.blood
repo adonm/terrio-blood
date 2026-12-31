@@ -436,12 +436,13 @@ priv fn parse_gml_pos_list(raw: str, dim: u64, swap_xy: bool) -> Vec<Point2> fai
 priv fn is_gml_geom_tag(tag: str) -> bool {
     tag == "Point" || tag == "LineString" || tag == "Polygon"
         || tag == "MultiPoint" || tag == "MultiLineString" || tag == "MultiCurve"
-        || tag == "MultiPolygon" || tag == "MultiSurface"
+        || tag == "MultiPolygon" || tag == "MultiSurface" || tag == "MultiGeometry"
         || tag == "LinearRing" || tag == "exterior" || tag == "interior"
         || tag == "outerBoundaryIs" || tag == "innerBoundaryIs"
         || tag == "pos" || tag == "posList" || tag == "coordinates"
         || tag == "pointMember" || tag == "curveMember" || tag == "surfaceMember"
-        || tag == "polygonMember" || tag == "lineStringMember" || tag == "geometry"
+        || tag == "polygonMember" || tag == "lineStringMember"
+        || tag == "geometryMember" || tag == "geometryMembers" || tag == "geometry"
 }
 
 /// Parse a GML 2/3 `FeatureCollection` XML string into a `VectorLayer`.

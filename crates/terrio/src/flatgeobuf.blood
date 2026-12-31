@@ -228,6 +228,8 @@ priv fn fgb_parse_geometry(buf: [u8], tbl: u64, default_type: u8, depth: u64) ->
             }
             .Some(.MultiLineString(lines))
         }
+        6 => .Some(.MultiPolygon([]))
+        7 => .Some(.GeometryCollection([]))
         _ => fail TerrioError.Unsupported { feature: "FlatGeobuf geometry type $gtype" }
     }
 }

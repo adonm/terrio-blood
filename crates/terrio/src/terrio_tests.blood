@@ -834,8 +834,63 @@ test "GeometryCollection round-trips across WKT, WKB, GeoJSON, FlatGeobuf, KML, 
     let gml_rt = parse_gml_layer(gml, "mixed")?
     assert gml_rt.features.len() == 1 && gml_rt.features[0].geometry is .Some(.GeometryCollection(_))
 
-    // Reproject + clip_bounds + simplify
+    // Reproject + clip_bounds + simplify + centroid + buffer
     let reproj = VectorLayer.reproject(layer, "EPSG:3857")?
     assert reproj.features[0].geometry is .Some(.GeometryCollection(_))
     assert Geometry.clip_bounds(gc_wkt, Bounds2 { min_x: 0.0, min_y: 0.0, max_x: 2.0, max_y: 2.0 }).is_some()
+    assert Geometry.simplify(gc_wkt, 0.1) is .GeometryCollection(sv) && sv.len() == 3
+    if Geometry.centroid(gc_wkt) is .Some(c) {
+        // Highest-dimension (2D polygon) centroid dominates mixed collection
+        assert_near(c.x, 1.0, 1e-9)
+        assert_near(c.y, 1.0, 1e-9)
+    } else { assert false }
+    assert Geometry.buffer(gc_wkt, 0.5, 8)? is .Some(.GeometryCollection(bv)) && bv.len() == 3
+
+    // Empty GeometryCollection round-trip across WKT, WKB, GeoJSON, and FlatGeobuf
+    let empty_gc = Geometry.GeometryCollection([])
+    assert Geometry.is_valid(empty_gc)
+    assert Geometry.bounds(empty_gc) is .None
+    assert Geometry.centroid(empty_gc) is .None
+    let empty_wkt = to_wkt_geom(empty_gc)
+    assert empty_wkt == "GEOMETRYCOLLECTION EMPTY"
+    assert parse_wkt_geom(empty_wkt)? is .GeometryCollection(ev) && ev.len() == 0
+    assert parse_wkt_geom("GEOMETRYCOLLECTION Z EMPTY")? is .GeometryCollection(ezv) && ezv.len() == 0
+    let empty_wkb = to_wkb_geom(empty_gc)
+    assert parse_wkb_geom(empty_wkb.view_of())? is .GeometryCollection(ewv) && ewv.len() == 0
+    let empty_layer = VectorLayer {
+        name: "empty_gc"
+        crs_spec: .Some("EPSG:4326")
+        features: [Feature { id: .Some(1), geometry: .Some(empty_gc), properties: Map.new() }]
+    }
+    let empty_gj = parse_geojson(to_geojson(empty_layer), "empty_gc")?
+    assert empty_gj.features[0].geometry is .Some(.GeometryCollection(egv)) && egv.len() == 0
+    let empty_fgb = parse_flatgeobuf_bytes(to_flatgeobuf_bytes(empty_layer).view_of(), "empty_gc")?
+    assert empty_fgb.features[0].geometry is .Some(.GeometryCollection(efv)) && efv.len() == 0
+
+    // Nested GeometryCollection and depth guard in WKT and GeoJSON
+    let nested = Geometry.GeometryCollection([
+        Geometry.Point(Point2 { x: 1.0, y: 2.0 }),
+        Geometry.GeometryCollection([Geometry.LineString([Point2 { x: 0.0, y: 0.0 }, Point2 { x: 3.0, y: 4.0 }])]),
+    ])
+    assert parse_wkt_geom(to_wkt_geom(nested))? is .GeometryCollection(nv) && nv.len() == 2
+    let deep_wkt = "POINT (0 0)"
+    let deep_gj = "{\"type\":\"Point\",\"coordinates\":[0,0]}"
+    for _ in 0u64..20 {
+        deep_wkt = "GEOMETRYCOLLECTION ($deep_wkt)"
+        deep_gj = "{\"type\":\"GeometryCollection\",\"geometries\":[$deep_gj]}"
+    }
+    assert (try parse_wkt_geom(deep_wkt)).is_err()
+    assert (try parse_geojson(deep_gj, "deep")).is_err()
+
+    // Direct GML MultiGeometry child does not leak as an attribute property
+    let gml_direct = "<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:t=\"http://t\"><gml:featureMember><t:F><gml:MultiGeometry><gml:geometryMember><gml:Point><gml:pos>1 2</gml:pos></gml:Point></gml:geometryMember><gml:geometryMember><gml:LineString><gml:posList>0 0 1 1</gml:posList></gml:LineString></gml:geometryMember></gml:MultiGeometry></t:F></gml:featureMember></gml:FeatureCollection>"
+    let gml_direct_rt = parse_gml_layer(gml_direct, "d")?
+    assert gml_direct_rt.features.len() == 1
+    assert gml_direct_rt.features[0].geometry is .Some(.GeometryCollection(dgv)) && dgv.len() == 2
+    assert gml_direct_rt.features[0].properties.len() == 0
+
+    // ESRI Shapefile cleanly rejects GeometryCollection
+    provide { std.sys.MemFs } {
+        assert (try write_shapefile("/gc.shp", layer)).is_err()
+    }
 }

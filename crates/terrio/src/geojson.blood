@@ -39,7 +39,10 @@ priv fn parse_json_ring_array(c: std.json.Cursor) -> Vec<Vec<Point2>> fails { Te
     rings
 }
 
-priv fn parse_json_geom(c: std.json.Cursor) -> Option<Geometry> fails { TerrioError } {
+priv fn parse_json_geom_at(c: std.json.Cursor, depth: u64) -> Option<Geometry> fails { TerrioError } {
+    if depth > 16 {
+        fail TerrioError.Format { message: "GeoJSON geometry nesting depth exceeded" }
+    }
     let k = c.kind() catch { e => fail map_json_err(e) }
     if k is .Null {
         return .None
@@ -55,7 +58,7 @@ priv fn parse_json_geom(c: std.json.Cursor) -> Option<Geometry> fails { TerrioEr
         while true {
             let elem = cur.next_elem() catch { e => fail map_json_err(e) }
             let .Some(ec) = elem else { break }
-            if parse_json_geom(ec)? is .Some(child) {
+            if parse_json_geom_at(ec, depth + 1)? is .Some(child) {
                 geoms.push(child)
             }
         }
@@ -83,6 +86,10 @@ priv fn parse_json_geom(c: std.json.Cursor) -> Option<Geometry> fails { TerrioEr
         }
         _ => fail TerrioError.Unsupported { feature: "GeoJSON geometry type `$gtype`" }
     }
+}
+
+priv fn parse_json_geom(c: std.json.Cursor) -> Option<Geometry> fails { TerrioError } {
+    parse_json_geom_at(c, 0)?
 }
 
 priv fn parse_json_properties(c: std.json.Cursor) -> Map<str, FieldValue> fails { TerrioError } {
