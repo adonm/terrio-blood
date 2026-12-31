@@ -206,7 +206,6 @@ test "GeoTIFF/COG write and read round-trip (DEFLATE, ZSTD, tiled COG, stats, cl
     let wb = RasterBuffer.bounds(warped)
     assert wb.min_x < -13_600_000.0 && wb.max_x > -13_500_000.0
     assert_near(warped.data[4 * 8 + 4], 44.0, 4.0)
-
     // Metadata-only reader avoids pixel allocation while matching dimensions and CRS.
     let meta = read_geotiff_meta_bytes(cog_bytes.view_of())?
     assert meta.width == 8 && meta.height == 8 && meta.data.len() == 0
@@ -281,7 +280,6 @@ test "WKT, WKB, planar geometry ops, GeoJSON, Shapefile, and CSV round-trips" {
         write_vector_file("/vec/cities.geojsonl", from_csv)?
         let from_seq = read_vector_file("/vec/cities.geojsonl")?
         assert from_seq.features.len() == 2
-
         // Multi-byte UTF-8 and quoted newlines round-trip cleanly in GeoJSON and CSV.
         let utf8_props: Map<str, FieldValue> = Map.new()
         utf8_props.insert("name", .Text("São Paulo\nLine 2"))
@@ -317,4 +315,49 @@ test "WKT, WKB, planar geometry ops, GeoJSON, Shapefile, and CSV round-trips" {
         let merc_layer = VectorLayer.reproject(layer, "EPSG:3857")?
         assert (try write_vector_file("/vec/bad_merc.geojson", merc_layer)).is_err()
     }
+}
+
+test "LAS 1.2 point cloud write/read, Zarr v3 ZSTD round-trip, and STAC Item parsing" {
+    let pts: Vec<LasPoint> = [
+        LasPoint { x: 500_001.25, y: 4_200_010.5, z: 123.45, intensity: 250, classification: 2, return_number: 1, num_returns: 1 },
+        LasPoint { x: 500_005.75, y: 4_200_020.25, z: 130.0, intensity: 400, classification: 5, return_number: 1, num_returns: 2 },
+    ]
+    let las_bytes = write_las_bytes(pts, .Some("EPSG:32610"))?
+    let cloud = read_las_bytes(las_bytes.view_of())?
+    assert cloud.header.point_count == 2
+    assert cloud.header.crs_spec == .Some("EPSG:32610")
+    assert_near(cloud.points[0].x, 500_001.25, 1e-3)
+    assert_near(cloud.points[1].z, 130.0, 1e-3)
+    assert cloud.points[1].classification == 5
+    let layer = LasCloud.to_vector_layer(cloud, "lidar")
+    assert layer.features.len() == 2
+
+    // Zarr v3 ZSTD array write/read via MemFs
+    provide { std.sys.MemFs } {
+        write_zarr_v3_f32("/arr.zarr", 2, 2, [1.5, 2.5, 3.5, 4.5])?
+        let (meta, vals) = read_zarr_v3_f32("/arr.zarr")?
+        assert meta.zarr_format == 3
+        assert meta.codec == "zstd"
+        assert vals.len() == 4
+        assert_near(vals[3], 4.5, 1e-5)
+    }
+
+    // STAC Item parsing with 6-element 3D bbox [minx, miny, minz, maxx, maxy, maxz] and antimeridian bbox
+    let stac_json = "{\"type\":\"Feature\",\"id\":\"S2A_TILE\",\"collection\":\"sentinel-2\",\"bbox\":[-122.5,37.5,10.0,-122.0,38.0,500.0],\"properties\":{\"datetime\":\"2026-06-01T18:00:00Z\",\"proj:epsg\":32610},\"assets\":{\"\\u0076isual\":{\"href\":\"https://example.org/tci.tif\",\"type\":\"image/tiff; application=geotiff; profile=cloud-optimized\",\"title\":\"True color\"}}}"
+    let items = parse_stac_items(stac_json)?
+    assert items.len() == 1
+    assert items[0].id == "S2A_TILE"
+    assert items[0].crs_spec == .Some("EPSG:32610")
+    assert items[0].assets.len() == 1
+    assert items[0].assets[0].key == "visual"
+    let .Some(sb) = items[0].bbox else { assert false; return }
+    assert_near(sb.min_x, -122.5, 1e-9)
+    assert_near(sb.max_x, -122.0, 1e-9)
+    assert_near(sb.max_y, 38.0, 1e-9)
+
+    let anti_json = "{\"type\":\"Feature\",\"id\":\"FIJI\",\"bbox\":[177.0,-20.0,-178.0,-16.0],\"properties\":{},\"assets\":{}}"
+    let anti = parse_stac_items(anti_json)?
+    let .Some(ab) = anti[0].bbox else { assert false; return }
+    assert_near(ab.min_x, 177.0, 1e-9)
+    assert_near(ab.max_x, -178.0, 1e-9)
 }
