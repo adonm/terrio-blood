@@ -1,0 +1,41 @@
+// Zero-import WebAssembly C ABI scaffold for terrio-blood.
+
+namespace terrio_wasm
+
+/// Encode `FormatId` as a stable integer code for C / WebAssembly callers.
+pub fn format_code(fmt: terrio.FormatId) -> i32 {
+    match fmt {
+        .GeoTiff => 1
+        .BigTiff => 2
+        .GeoJson => 3
+        .GeoPackage => 4
+        .GeoParquet => 5
+        .Shapefile => 6
+        .FlatGeobuf => 7
+        .Las => 8
+        .Laz => 9
+        .Zarr => 10
+        .NetCdf => 11
+        .Csv => 12
+        .Unknown => 0
+    }
+}
+
+/// Detect a geospatial format code from its first 4 magic bytes packed little-endian into `u32`.
+@export("terrio_detect_magic4")
+pub fn detect_magic4(magic_le: u32) -> i32 {
+    let b0 = (magic_le & 0xFF).to_u8()
+    let b1 = ((magic_le >> 8) & 0xFF).to_u8()
+    let b2 = ((magic_le >> 16) & 0xFF).to_u8()
+    let b3 = ((magic_le >> 24) & 0xFF).to_u8()
+    let buf: [u8; 4] = [b0, b1, b2, b3]
+    format_code(terrio.detect_format_bytes(buf))
+}
+
+test "detect_magic4 recognizes TIFF and Parquet magic headers" {
+    let tiff_le: u32 = 0x002A4949
+    let par1: u32 = 0x31524150
+    assert detect_magic4(tiff_le) == 1
+    assert detect_magic4(par1) == 5
+    assert detect_magic4(0) == 0
+}

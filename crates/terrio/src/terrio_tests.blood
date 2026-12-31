@@ -1,0 +1,102 @@
+// Unit and property tests for terrio core types, raster/vector models, and format probing.
+
+namespace terrio
+
+priv fn assert_near(got: f64, want: f64, tol: f64) {
+    assert std.f64.abs(got - want) <= tol
+}
+
+test "Bounds2 validation, containment, intersection, and union" {
+    let a = Bounds2.new(0.0, 0.0, 10.0, 20.0)?
+    let b = Bounds2.new(5.0, 10.0, 15.0, 30.0)?
+    assert_near(Bounds2.width(a), 10.0, 1e-12)
+    assert_near(Bounds2.height(a), 20.0, 1e-12)
+    assert Bounds2.contains(a, Point2 { x: 5.0, y: 10.0 })
+    assert !Bounds2.contains(a, Point2 { x: 11.0, y: 10.0 })
+    assert Bounds2.intersects(a, b)
+    let u = Bounds2.union(a, b)
+    assert_near(u.min_x, 0.0, 1e-12)
+    assert_near(u.max_x, 15.0, 1e-12)
+    assert_near(u.min_y, 0.0, 1e-12)
+    assert_near(u.max_y, 30.0, 1e-12)
+    assert (try Bounds2.new(10.0, 0.0, 5.0, 1.0)).is_err()
+}
+
+test "GeoTransform north-up forward, inverse, and raster bounds" {
+    let gt = GeoTransform.north_up(500_000.0, 4_200_000.0, 10.0, 10.0)?
+    let w = GeoTransform.pixel_to_world(gt, 25.0, 40.0)
+    assert_near(w.x, 500_250.0, 1e-12)
+    assert_near(w.y, 4_199_600.0, 1e-12)
+    let px = GeoTransform.world_to_pixel(gt, w.x, w.y)?
+    assert_near(px.x, 25.0, 1e-12)
+    assert_near(px.y, 40.0, 1e-12)
+    let rb = GeoTransform.raster_bounds(gt, 100, 50)
+    assert_near(rb.min_x, 500_000.0, 1e-12)
+    assert_near(rb.max_x, 501_000.0, 1e-12)
+    assert_near(rb.min_y, 4_199_500.0, 1e-12)
+    assert_near(rb.max_y, 4_200_000.0, 1e-12)
+}
+
+test "property: GeoTransform world_to_pixel inverts pixel_to_world" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let col = tape.pick(10_000).to_f64() * 0.25
+    let row = tape.pick(10_000).to_f64() * 0.25
+    let gt = GeoTransform { c: -120.0, a: 0.001, b: 0.0002, f: 45.0, d: 0.0001, e: -0.001 }
+    let w = GeoTransform.pixel_to_world(gt, col, row)
+    let back = GeoTransform.world_to_pixel(gt, w.x, w.y)?
+    assert_near(back.x, col, 1e-9)
+    assert_near(back.y, row, 1e-9)
+}
+
+test "RasterDataset bounds, PixelType sizes, and window validation" {
+    assert PixelType.byte_size(.U8) == 1
+    assert PixelType.byte_size(.F32) == 4
+    assert PixelType.byte_size(.F64) == 8
+    let gt = GeoTransform.north_up(0.0, 100.0, 1.0, 1.0)?
+    let bands: Vec<RasterBand> = [RasterBand { index: 1, pixel_type: .F32, nodata: .Some(-9999.0), description: "elevation" }]
+    let ds = RasterDataset { width: 100, height: 100, transform: gt, crs_spec: .Some("EPSG:4326"), bands }
+    let b = RasterDataset.bounds(ds)
+    assert_near(b.max_x, 100.0, 1e-12)
+    let w = RasterDataset.validate_window(ds, Window { col_off: 10, row_off: 20, width: 30, height: 40 })?
+    assert Window.pixel_count(w) == 1200
+    assert (try RasterDataset.validate_window(ds, Window { col_off: 90, row_off: 0, width: 20, height: 10 })).is_err()
+}
+
+test "VectorLayer and Geometry bounds" {
+    let props1: Map<str, FieldValue> = Map.new()
+    props1.insert("name", .Text("alpha"))
+    let f1 = Feature { id: .Some(1), geometry: .Some(.Point(Point2 { x: -122.4, y: 37.7 })), properties: props1 }
+    let props2: Map<str, FieldValue> = Map.new()
+    props2.insert("count", .Int(42))
+    let line: Vec<Point2> = [Point2 { x: -120.0, y: 35.0 }, Point2 { x: -125.0, y: 40.0 }]
+    let f2 = Feature { id: .Some(2), geometry: .Some(.LineString(line)), properties: props2 }
+    let layer = VectorLayer { name: "sites", crs_spec: .Some("EPSG:4326"), features: [f1, f2] }
+    let .Some(b) = VectorLayer.bounds(layer) else { assert false; return }
+    assert_near(b.min_x, -125.0, 1e-12)
+    assert_near(b.max_x, -120.0, 1e-12)
+    assert_near(b.min_y, 35.0, 1e-12)
+    assert_near(b.max_y, 40.0, 1e-12)
+}
+
+test "format detection by magic bytes, extension, and MemFs probe_dataset" {
+    let tiff_le: [u8; 4] = ['I', 'I', 42, 0]
+    let bigtiff: [u8; 4] = ['I', 'I', 43, 0]
+    let parquet: [u8; 4] = ['P', 'A', 'R', '1']
+    let las: [u8; 4] = ['L', 'A', 'S', 'F']
+    assert detect_format_bytes(tiff_le) == .GeoTiff
+    assert detect_format_bytes(bigtiff) == .BigTiff
+    assert detect_format_bytes(parquet) == .GeoParquet
+    assert detect_format("scan.copc.laz", las) == .Laz
+    assert detect_format_path("data.zarr") == .Zarr
+    assert known_formats().len() == 12
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let hdr: Vec<u8> = ['I', 'I', 42, 0, 8, 0, 0, 0]
+        std.sys.Fs.write("/data/dem.tif", hdr)?
+        let info = probe_dataset("/data/dem.tif")?
+        assert info.format == .GeoTiff
+        assert info.kind == .Raster
+        assert info.byte_size == 8
+    }
+}

@@ -1,0 +1,3 @@
+Workspace {
+    members: ["crates/terrio", "crates/terrio_cli", "wasm"]
+}

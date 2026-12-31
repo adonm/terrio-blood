@@ -1,0 +1,218 @@
+// Core spatial primitives: Point2, Bounds2, GeoTransform, PixelType, DriverKind, and DatasetInfo.
+
+namespace terrio
+
+/// Current version string of terrio-blood.
+pub const VERSION: str = "0.1.0"
+
+/// 2D coordinate `(x, y)`.
+@derive(Copy, Show)
+pub struct Point2 {
+    pub x: f64
+    pub y: f64
+}
+
+/// 2D axis-aligned bounding box `(min_x, min_y, max_x, max_y)`.
+@derive(Copy, Show)
+pub struct Bounds2 {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+/// Create a validated bounding box (`min <= max` and all finite).
+pub fn Bounds2.new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Bounds2 fails { TerrioError } {
+    if !std.f64.is_finite(min_x) || !std.f64.is_finite(min_y) || !std.f64.is_finite(max_x) || !std.f64.is_finite(max_y) {
+        fail TerrioError.InvalidArgument { message: "bounds coordinates must be finite" }
+    }
+    if min_x > max_x || min_y > max_y {
+        fail TerrioError.InvalidArgument { message: "bounds min must not exceed max" }
+    }
+    Bounds2 { min_x, min_y, max_x, max_y }
+}
+
+pub fn Bounds2.width(b: Bounds2) -> f64 {
+    b.max_x - b.min_x
+}
+
+pub fn Bounds2.height(b: Bounds2) -> f64 {
+    b.max_y - b.min_y
+}
+
+pub fn Bounds2.contains(b: Bounds2, p: Point2) -> bool {
+    p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y
+}
+
+pub fn Bounds2.intersects(a: Bounds2, b: Bounds2) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+pub fn Bounds2.union(a: Bounds2, b: Bounds2) -> Bounds2 {
+    Bounds2 {
+        min_x: std.f64.min(a.min_x, b.min_x)
+        min_y: std.f64.min(a.min_y, b.min_y)
+        max_x: std.f64.max(a.max_x, b.max_x)
+        max_y: std.f64.max(a.max_y, b.max_y)
+    }
+}
+
+/// GDAL-compatible 6-parameter affine geotransform mapping pixel `(col, row)` to world `(x, y)`:
+///   `x = c + col * a + row * b`
+///   `y = f + col * d + row * e`
+@derive(Copy, Show)
+pub struct GeoTransform {
+    pub c: f64
+    pub a: f64
+    pub b: f64
+    pub f: f64
+    pub d: f64
+    pub e: f64
+}
+
+/// North-up geotransform with top-left corner `(origin_x, origin_y)` and pixel size `(px_w, px_h)`.
+pub fn GeoTransform.north_up(origin_x: f64, origin_y: f64, px_w: f64, px_h: f64) -> GeoTransform fails { TerrioError } {
+    if !std.f64.is_finite(origin_x) || !std.f64.is_finite(origin_y) || !std.f64.is_finite(px_w) || !std.f64.is_finite(px_h) {
+        fail TerrioError.InvalidArgument { message: "geotransform parameters must be finite" }
+    }
+    if px_w <= 0.0 || px_h <= 0.0 {
+        fail TerrioError.InvalidArgument { message: "pixel dimensions must be positive" }
+    }
+    GeoTransform { c: origin_x, a: px_w, b: 0.0, f: origin_y, d: 0.0, e: -px_h }
+}
+
+/// Map pixel coordinates `(col, row)` to world `(x, y)`.
+pub fn GeoTransform.pixel_to_world(gt: GeoTransform, col: f64, row: f64) -> Point2 {
+    Point2 {
+        x: gt.c + col * gt.a + row * gt.b
+        y: gt.f + col * gt.d + row * gt.e
+    }
+}
+
+/// Invert a geotransform to map world `(x, y)` back to pixel `(col, row)`.
+pub fn GeoTransform.world_to_pixel(gt: GeoTransform, x: f64, y: f64) -> Point2 fails { TerrioError } {
+    let det = gt.a * gt.e - gt.b * gt.d
+    if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-18 {
+        fail TerrioError.InvalidArgument { message: "singular geotransform (determinant is zero)" }
+    }
+    let dx = x - gt.c
+    let dy = y - gt.f
+    Point2 {
+        x: (gt.e * dx - gt.b * dy) / det
+        y: (-gt.d * dx + gt.a * dy) / det
+    }
+}
+
+/// Compute the world bounding box of a raster of size `(cols, rows)`.
+pub fn GeoTransform.raster_bounds(gt: GeoTransform, cols: u64, rows: u64) -> Bounds2 {
+    let w = cols.to_f64()
+    let h = rows.to_f64()
+    let p00 = GeoTransform.pixel_to_world(gt, 0.0, 0.0)
+    let p10 = GeoTransform.pixel_to_world(gt, w, 0.0)
+    let p01 = GeoTransform.pixel_to_world(gt, 0.0, h)
+    let p11 = GeoTransform.pixel_to_world(gt, w, h)
+    Bounds2 {
+        min_x: std.f64.min(std.f64.min(p00.x, p10.x), std.f64.min(p01.x, p11.x))
+        min_y: std.f64.min(std.f64.min(p00.y, p10.y), std.f64.min(p01.y, p11.y))
+        max_x: std.f64.max(std.f64.max(p00.x, p10.x), std.f64.max(p01.x, p11.x))
+        max_y: std.f64.max(std.f64.max(p00.y, p10.y), std.f64.max(p01.y, p11.y))
+    }
+}
+
+/// Pixel sample data type for raster bands.
+@derive(Copy, Show, Eq)
+pub enum PixelType {
+    U8
+    I8
+    U16
+    I16
+    U32
+    I32
+    U64
+    I64
+    F32
+    F64
+}
+
+pub fn PixelType.byte_size(pt: PixelType) -> u64 {
+    match pt {
+        .U8 | .I8 => 1
+        .U16 | .I16 => 2
+        .U32 | .I32 | .F32 => 4
+        .U64 | .I64 | .F64 => 8
+    }
+}
+
+/// High-level geospatial driver family.
+@derive(Copy, Show, Eq)
+pub enum DriverKind {
+    Raster
+    Vector
+    PointCloud
+    Multidim
+    Unknown
+}
+
+pub fn DriverKind.name(kind: DriverKind) -> str {
+    match kind {
+        .Raster => "Raster"
+        .Vector => "Vector"
+        .PointCloud => "PointCloud"
+        .Multidim => "Multidim"
+        .Unknown => "Unknown"
+    }
+}
+
+/// Recognized geospatial file formats.
+@derive(Copy, Show, Eq)
+pub enum FormatId {
+    GeoTiff
+    BigTiff
+    GeoJson
+    GeoPackage
+    GeoParquet
+    Shapefile
+    FlatGeobuf
+    Las
+    Laz
+    Zarr
+    NetCdf
+    Csv
+    Unknown
+}
+
+pub fn FormatId.name(fmt: FormatId) -> str {
+    match fmt {
+        .GeoTiff => "GeoTIFF"
+        .BigTiff => "BigTIFF"
+        .GeoJson => "GeoJSON"
+        .GeoPackage => "GeoPackage"
+        .GeoParquet => "GeoParquet"
+        .Shapefile => "Shapefile"
+        .FlatGeobuf => "FlatGeobuf"
+        .Las => "LAS"
+        .Laz => "LAZ"
+        .Zarr => "Zarr"
+        .NetCdf => "NetCDF"
+        .Csv => "CSV"
+        .Unknown => "Unknown"
+    }
+}
+
+pub fn FormatId.driver_kind(fmt: FormatId) -> DriverKind {
+    match fmt {
+        .GeoTiff | .BigTiff => .Raster
+        .GeoJson | .GeoPackage | .GeoParquet | .Shapefile | .FlatGeobuf | .Csv => .Vector
+        .Las | .Laz => .PointCloud
+        .Zarr | .NetCdf => .Multidim
+        .Unknown => .Unknown
+    }
+}
+
+/// High-level summary returned when probing a dataset file.
+pub struct DatasetInfo {
+    pub path: str
+    pub format: FormatId
+    pub kind: DriverKind
+    pub byte_size: u64
+}

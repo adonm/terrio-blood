@@ -1,0 +1,7 @@
+terrio-blood is a Blood port of terrio (https://github.com/opengeos/terrio),
+licensed under the MIT License.
+
+Coordinate reference system support builds on terrio-crs-blood
+(https://github.com/opengeos/terrio-crs-blood), derived from terrio-crs and PROJ
+(MIT License), with EPSG, Esri, and IAU 2015 catalog data attributions documented
+in that repository's NOTICE file.

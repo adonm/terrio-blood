@@ -1,0 +1,13 @@
+// Core error types for terrio-blood.
+
+namespace terrio
+
+/// Unified error type for geospatial I/O, parsing, and transformation operations.
+@derive(Show, Eq)
+pub enum TerrioError {
+    Io { path: str, message: str }
+    Format { message: str }
+    Unsupported { feature: str }
+    InvalidArgument { message: str }
+    Crs { message: str }
+}

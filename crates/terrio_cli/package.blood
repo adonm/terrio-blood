@@ -1,0 +1,9 @@
+Package {
+    name: "terrio_cli"
+    version: "0.1.0"
+    src: "src"
+    entry: "terrio_cli.main"
+    deps: [
+        Dep { name: "terrio" }
+    ]
+}

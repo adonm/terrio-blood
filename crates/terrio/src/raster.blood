@@ -1,0 +1,47 @@
+// Core raster dataset metadata and windowed region definitions.
+
+namespace terrio
+
+/// Rectangular pixel window `(col_off, row_off, width, height)`.
+@derive(Copy, Show, Eq)
+pub struct Window {
+    pub col_off: u64
+    pub row_off: u64
+    pub width: u64
+    pub height: u64
+}
+
+pub fn Window.pixel_count(w: Window) -> u64 {
+    w.width * w.height
+}
+
+/// Metadata for a single raster band.
+pub struct RasterBand {
+    pub index: u32
+    pub pixel_type: PixelType
+    pub nodata: Option<f64>
+    pub description: str
+}
+
+/// In-memory raster dataset descriptor (driver implementations populate this in Phase 2).
+pub struct RasterDataset {
+    pub width: u64
+    pub height: u64
+    pub transform: GeoTransform
+    pub crs_spec: Option<str>
+    pub bands: Vec<RasterBand>
+}
+
+pub fn RasterDataset.bounds(ds: RasterDataset) -> Bounds2 {
+    GeoTransform.raster_bounds(ds.transform, ds.width, ds.height)
+}
+
+pub fn RasterDataset.validate_window(ds: RasterDataset, w: Window) -> Window fails { TerrioError } {
+    if w.width == 0 || w.height == 0 {
+        fail TerrioError.InvalidArgument { message: "raster window width and height must be non-zero" }
+    }
+    if w.col_off > ds.width || w.row_off > ds.height || w.width > ds.width - w.col_off || w.height > ds.height - w.row_off {
+        fail TerrioError.InvalidArgument { message: "raster window exceeds dataset dimensions" }
+    }
+    w
+}

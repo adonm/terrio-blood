@@ -1,0 +1,85 @@
+// Core vector geometry, attribute, and feature layer data model.
+
+namespace terrio
+
+/// Typed feature attribute value.
+pub enum FieldValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(str)
+}
+
+/// OGC Simple Features 2D geometry primitives.
+pub enum Geometry {
+    Point(Point2)
+    LineString(Vec<Point2>)
+    Polygon(Vec<Vec<Point2>>)
+    MultiPoint(Vec<Point2>)
+}
+
+priv fn extend_bounds(mut acc: Option<Bounds2>, p: Point2) -> Option<Bounds2> {
+    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+        return acc
+    }
+    if acc is .Some(b) {
+        .Some(Bounds2 {
+            min_x: std.f64.min(b.min_x, p.x)
+            min_y: std.f64.min(b.min_y, p.y)
+            max_x: std.f64.max(b.max_x, p.x)
+            max_y: std.f64.max(b.max_y, p.y)
+        })
+    } else {
+        .Some(Bounds2 { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y })
+    }
+}
+
+/// Compute the 2D bounding box of a geometry, or `.None` if empty.
+pub fn Geometry.bounds(g: Geometry) -> Option<Bounds2> {
+    let acc: Option<Bounds2> = .None
+    match g {
+        .Point(p) => extend_bounds(mut acc, p)
+        .LineString(pts) | .MultiPoint(pts) => {
+            for p in pts {
+                acc = extend_bounds(mut acc, p)
+            }
+            acc
+        }
+        .Polygon(rings) => {
+            for ring in rings {
+                for p in ring {
+                    acc = extend_bounds(mut acc, p)
+                }
+            }
+            acc
+        }
+    }
+}
+
+/// A single vector feature with optional geometry and named attributes.
+pub struct Feature {
+    pub id: Option<i64>
+    pub geometry: Option<Geometry>
+    pub properties: Map<str, FieldValue>
+}
+
+/// Collection of vector features sharing a layer name and optional CRS.
+pub struct VectorLayer {
+    pub name: str
+    pub crs_spec: Option<str>
+    pub features: Vec<Feature>
+}
+
+/// Compute the union bounding box across all features in a layer.
+pub fn VectorLayer.bounds(layer: VectorLayer) -> Option<Bounds2> {
+    let acc: Option<Bounds2> = .None
+    for feat in layer.features {
+        if feat.geometry is .Some(g) {
+            if Geometry.bounds(g) is .Some(gb) {
+                acc = if acc is .Some(cur) { .Some(Bounds2.union(cur, gb)) } else { .Some(gb) }
+            }
+        }
+    }
+    acc
+}

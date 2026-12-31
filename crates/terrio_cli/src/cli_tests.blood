@@ -1,0 +1,15 @@
+// Tests for terrio_cli using MemFs.
+
+namespace terrio_cli
+
+test "format_dataset_info prints format, kind, and byte size" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sample")?
+        let gjson = std.bytes.of_str("{\"type\":\"FeatureCollection\",\"features\":[]}")
+        std.sys.Fs.write("/sample/points.geojson", gjson)?
+        let info = terrio.probe_dataset("/sample/points.geojson")?
+        let rendered = format_dataset_info(info)
+        assert rendered.contains("Format: GeoJSON")
+        assert rendered.contains("Kind:   Vector")
+    }
+}
