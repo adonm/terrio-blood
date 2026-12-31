@@ -8,7 +8,7 @@ The `wasm/` workspace member (`terrio_wasm`) compiles to a standalone `wasm32-un
 blood build terrio_wasm --target wasm32-unknown-unknown --emit cdylib -o web/terrio.wasm
 ```
 
-Typical binary size: **1.1 MiB** raw (**532 KiB** gzipped), with **0 WebAssembly imports**.
+Typical binary size: **1.0 MiB** raw (**505 KiB** gzipped), with **0 WebAssembly imports**.
 
 ## Exported C ABI Functions
 
@@ -23,7 +23,11 @@ Typical binary size: **1.1 MiB** raw (**532 KiB** gzipped), with **0 WebAssembly
 
 Memory management uses the Blood runtime exports `blood_alloc(size, align)` and `blood_free(ptr, size)`.
 
-## JavaScript Wrapper & Playground
+## Live Playground
+
+Try the compiled zero-import WebAssembly module directly in your browser at **[blood.terrio.dev/playground/](https://blood.terrio.dev/playground/)**. The `terrio.wasm` artifact is compiled from source in GitHub Actions and verified to have 0 WebAssembly host imports on every deployment.
+
+## JavaScript Wrapper & Local Development
 
 See `web/terrio.js` for a zero-dependency ES module wrapper and `web/index.html` for a local browser playground:
 
