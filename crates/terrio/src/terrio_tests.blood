@@ -780,7 +780,7 @@ test "LAZ Point10 compression, COPC octree hierarchy, multi-chunk Zarr v2/v3, an
 }
 
 test "GeoTIFF tile-selective window and bbox reads match full decode" {
-    // 32x32 2-band raster with 16x16 tiles (4 tiles total) and north-up geotransform (0, 32), 1x1 pixels
+    // 32x32 2-band raster with 16x16 tiles (4 tiles total) and north-up geotransform (100, 232), 1x1 pixels
     let w: u64 = 32
     let h: u64 = 32
     let data: Vec<f64> = Vec.with_capacity(w * h * 2)
@@ -825,6 +825,27 @@ test "GeoTIFF tile-selective window and bbox reads match full decode" {
     assert_near(bwin.transform.f, 208.0, 1e-9)
     assert_near(bwin.data[0], 2416.0, 1e-5)
 
+    // Partially overlapping bbox clamps cleanly to the raster extent
+    let pwin = read_geotiff_bbox_bytes(tiled_bytes.view_of(), Bounds2 { min_x: 128.0, min_y: 190.0, max_x: 140.0, max_y: 204.0 })?
+    assert pwin.width == 4 && pwin.height == 4
+    assert_near(pwin.transform.c, 128.0, 1e-9)
+    assert_near(pwin.transform.f, 204.0, 1e-9)
+    assert_near(pwin.data[0], 2828.0, 1e-5)
+
+    // Prove tile selectivity: corrupting tile (0,0) payload breaks full decode,
+    // while reading bottom-right tile (1,1) still succeeds untouched.
+    let (_, _, ifds) = parse_tiff_ifds(tiled_bytes.view_of())?
+    let bad_tiled = tiled_bytes.clone()
+    let t0_off = ifds[0].offsets[0]
+    let t0_cnt = ifds[0].byte_counts[0]
+    for i in 0u64..t0_cnt {
+        bad_tiled[t0_off + i] = 0xFFu8
+    }
+    assert (try read_geotiff_bytes(bad_tiled.view_of())).is_err()
+    let sel_win = read_geotiff_bbox_bytes(bad_tiled.view_of(), bb)?
+    assert sel_win.width == 8 && sel_win.height == 8
+    assert_near(sel_win.data[0], 2416.0, 1e-5)
+
     // Striped GeoTIFF window read matches too
     let strip_opts = GeoTiffWriteOptions {
         compression: .None, tiled: false, tile_size: 256,
@@ -836,6 +857,29 @@ test "GeoTIFF tile-selective window and bbox reads match full decode" {
     assert_near(swin.data[0], 605.0, 1e-5)
     assert_near(swin.data[56], 10605.0, 1e-5)
 
-    // Disjoint bbox fails cleanly
+    // Masked tiled GeoTIFF window read slices the transparency mask cleanly
+    let mask_vec: Vec<u8> = Vec.with_capacity(w * h)
+    for r in 0u64..h {
+        for c in 0u64..w {
+            mask_vec.push(if (r + c) % 2 == 0 { 255u8 } else { 0u8 })
+        }
+    }
+    let masked_rb = RasterBuffer { mask: .Some(mask_vec), ..rb }
+    let masked_bytes = write_geotiff_bytes(masked_rb, tiled_opts)?
+    let mwin = read_geotiff_window_bytes(masked_bytes.view_of(), 12, 10, 10, 12)?
+    let .Some(mwin_mask) = mwin.mask else { assert false; return }
+    assert mwin_mask.len() == 120
+    for r in 0u64..12 {
+        for c in 0u64..10 {
+            let exp_m = if ((10 + r) + (12 + c)) % 2 == 0 { 255u8 } else { 0u8 }
+            assert mwin_mask[r * 10 + c] == exp_m
+        }
+    }
+
+    // Disjoint, inverted, non-finite bbox and out-of-bounds/zero windows fail cleanly
     assert (try read_geotiff_bbox_bytes(tiled_bytes.view_of(), Bounds2 { min_x: 500.0, min_y: 500.0, max_x: 510.0, max_y: 510.0 })).is_err()
+    assert (try read_geotiff_bbox_bytes(tiled_bytes.view_of(), Bounds2 { min_x: 124.0, min_y: 200.0, max_x: 116.0, max_y: 208.0 })).is_err()
+    assert (try read_geotiff_bbox_bytes(tiled_bytes.view_of(), Bounds2 { min_x: std.f64.NAN, min_y: 200.0, max_x: 124.0, max_y: 208.0 })).is_err()
+    assert (try read_geotiff_window_bytes(tiled_bytes.view_of(), 0, 0, 0, 4)).is_err()
+    assert (try read_geotiff_window_bytes(tiled_bytes.view_of(), 28, 0, 8, 4)).is_err()
 }
